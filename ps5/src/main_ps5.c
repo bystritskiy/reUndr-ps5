@@ -77,6 +77,9 @@ static int unpack_image_in(const char *dir,const char *target) {
   size_t length=strlen(e->d_name);
   if(length<5||strcasecmp(e->d_name+length-4,".iso")||e->d_name[0]=='.')continue;
   snprintf(image,sizeof image,"%s/%s",dir,e->d_name);
+  /* An image at the top of a drive unpacks into <drive>/reUndr/game: make <drive>/reUndr first. */
+  { char parent[1024];snprintf(parent,sizeof parent,"%s",target);char *slash=strrchr(parent,'/');
+    if(slash&&slash!=parent) { *slash=0;mkdir(parent,0777); } }
   remove_tree(part);
   int result=nfsu1_image_extract(image,part,NULL,unpack_progress);
   if(result==NFSU1_IMAGE_OK) {
@@ -89,12 +92,18 @@ static int unpack_image_in(const char *dir,const char *target) {
  closedir(d);remove_tree(part);
  return unpacked;
 }
-static int unpack_image(const char *target) {
+/* Unpacks on the drive the image is on: /data/reUndr/game, /mnt/usbN/reUndr/game or /mnt/extN/reUndr/game,
+   so a game copied to a USB drive or the M.2 does not fill the console's own storage. Writes that folder to game. */
+static int unpack_image(char *game,size_t size) {
  char dir[64];
- if(unpack_image_in("/data/reUndr",target))return 1;
- for(int i=0;i<8;i++) {
-  snprintf(dir,sizeof dir,"/mnt/usb%d/reUndr",i);if(unpack_image_in(dir,target))return 1;
-  snprintf(dir,sizeof dir,"/mnt/usb%d",i);if(unpack_image_in(dir,target))return 1;
+ snprintf(game,size,"/data/reUndr/game");
+ if(unpack_image_in("/data/reUndr",game))return 1;
+ static const char *const drives[]={"/mnt/usb%d","/mnt/ext%d"};
+ for(int k=0;k<2;k++)for(int i=0;i<(k?2:8);i++) {
+  char drive[32];snprintf(drive,sizeof drive,drives[k],i);
+  snprintf(game,size,"%s/reUndr/game",drive);
+  snprintf(dir,sizeof dir,"%s/reUndr",drive);if(unpack_image_in(dir,game))return 1;
+  if(unpack_image_in(drive,game))return 1;
  }
  return 0;
 }
@@ -113,7 +122,7 @@ __attribute__((noreturn)) static void no_game(void) {
   {380,4,0,"reUndr runs your own copy of the original Xbox game."},
   {450,4,0,"Copy your disc image (.iso) to one of these places:"},
   {520,4,ACCENT,"/data/reUndr/"},
-  {570,4,ACCENT,"/mnt/usb0/reUndr/  or  /mnt/usb0/   (usb0 to usb7)"},
+  {570,4,ACCENT,"/mnt/usb0/reUndr/  or  /mnt/usb0/   (usb0 to usb7, ext0 to ext1)"},
   {650,4,0,"Or copy the unpacked disc to this folder:"},
   {700,4,ACCENT,"/data/reUndr/game/"},
   {860,4,0,"Then start reUndr again. Press Cross to close."}};
@@ -224,7 +233,8 @@ int main(int argc,char **argv) {
  if(!valid(dir)) {
    int found=0;
    for(int i=0;i<8&&!found;i++) { snprintf(dir,sizeof dir,"/mnt/usb%d/reUndr/game",i);found=valid(dir); }
-   if(!found&&unpack_image("/data/reUndr/game")) { snprintf(dir,sizeof dir,"/data/reUndr/game");found=valid(dir); }
+   for(int i=0;i<2&&!found;i++) { snprintf(dir,sizeof dir,"/mnt/ext%d/reUndr/game",i);found=valid(dir); }
+   if(!found&&unpack_image(dir,sizeof dir))found=valid(dir);
    if(!found)no_game();
    nfsu1_screen_close();
  }
