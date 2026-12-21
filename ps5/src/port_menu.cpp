@@ -60,8 +60,8 @@ double now_s()
 
 /* ── Rows ─────────────────────────────────────────────────────────── */
 
-enum Tab { kGraphics, kGameplay, kAudio, kWhatsNew, kTabCount };
-const char *const kTabNames[kTabCount] = { "Graphics", "Gameplay", "Audio", "What's New" };
+enum Tab { kGraphics, kGameplay, kController, kAudio, kWhatsNew, kTabCount };
+const char *const kTabNames[kTabCount] = { "Graphics", "Gameplay", "Controller", "Audio", "What's New" };
 
 struct Row {
     const char *label;
@@ -77,6 +77,15 @@ const char *const kAniso[] = { "Off", "2x", "4x", "8x", "16x" };
 const char *const kLod[] = { "1x", "2x", "3x", "4.5x", "6x", "8x" };
 const char *const kBlur[] = { "Off", "Low", "Original" };
 const char *const kVib[] = { "Off", "10%", "20%", "30%", "40%", "50%", "60%", "70%", "80%", "90%", "100%" };
+const char *const kHaptics[] = { "Classic", "Haptic" };
+const char *const kStrength[] = { "50%", "100%", "150%", "200%", "300%", "400%" };
+/* An effect: index = percent / 10. */
+const char *const kEffect[] = { "0%", "10%", "20%", "30%", "40%", "50%", "60%", "70%", "80%", "90%", "100%", "110%",
+                                "120%", "130%", "140%", "150%", "160%", "170%", "180%", "190%", "200%" };
+/* Drag Shift Point: index = percent - 85. */
+const char *const kShift[] = { "85%", "86%", "87%", "88%", "89%", "90%", "91%", "92%", "93%", "94%", "95%", "96%",
+                               "97%" };
+const char *const kTune[] = { "0", "1", "2", "3", "4", "5", "6", "7", "8" };
 /* Frame Rate lists 120 only on a 119.88 Hz output. */
 const char *const kFps[] = { "30 fps", "60 fps", "120 fps" };
 const char *const kTest[] = { "Off", "Front Left", "Front Right", "Centre", "Subwoofer", "Surround Left",
@@ -93,17 +102,100 @@ const Row kRows[] = {
     { "Detail Distance", NFSU1_OPT_LOD, kLod, kGraphics },
     { "Performance Overlay", NFSU1_OPT_OVERLAY, kOffOn, kGraphics },
     { "Benchmark", -1, nullptr, kGraphics },
-    { "Vibration", NFSU1_OPT_VIBRATION, kVib, kGameplay },
     { "Pause While Open", NFSU1_OPT_PAUSE, kOffOn, kGameplay },
     { "Text", NFSU1_OPT_TEXT_LANG, nullptr, kGameplay },
     { "Voice", NFSU1_OPT_VOICE_LANG, nullptr, kGameplay },
     { "Music", NFSU1_OPT_MUSIC, nullptr, kGameplay },
+    { "Vibration", NFSU1_OPT_VIBRATION, kVib, kController },
+    { "Adaptive Triggers", NFSU1_OPT_TRIGGERS, kOffOn, kController },
+    { "Haptics", NFSU1_OPT_HAPTICS, kHaptics, kController },
+    { "Haptics Strength", NFSU1_OPT_HAPTICS_STRENGTH, kStrength, kController },
+    /* The effects' labels come from haptics_ps5.c (row_label). */
+    { nullptr, NFSU1_OPT_HAPTICS_EFFECT + 0, kEffect, kController },
+    { nullptr, NFSU1_OPT_HAPTICS_EFFECT + 1, kEffect, kController },
+    { nullptr, NFSU1_OPT_HAPTICS_EFFECT + 2, kEffect, kController },
+    { nullptr, NFSU1_OPT_HAPTICS_EFFECT + 3, kEffect, kController },
+    { nullptr, NFSU1_OPT_HAPTICS_EFFECT + 4, kEffect, kController },
+    { nullptr, NFSU1_OPT_HAPTICS_EFFECT + 5, kEffect, kController },
+    { nullptr, NFSU1_OPT_HAPTICS_EFFECT + 6, kEffect, kController },
+    { nullptr, NFSU1_OPT_HAPTICS_EFFECT + 7, kEffect, kController },
+    { nullptr, NFSU1_OPT_HAPTICS_EFFECT + 8, kEffect, kController },
+    { nullptr, NFSU1_OPT_HAPTICS_EFFECT + 9, kEffect, kController },
+    { nullptr, NFSU1_OPT_HAPTICS_EFFECT + 10, kEffect, kController },
+    { nullptr, NFSU1_OPT_HAPTICS_EFFECT + 11, kEffect, kController },
+    { nullptr, NFSU1_OPT_HAPTICS_EFFECT + 12, kEffect, kController },
+    { "Drag Shift Point", NFSU1_OPT_DRAG_SHIFT, kShift, kController },
+    { "L2 Resistance", NFSU1_OPT_TRIGGERS_TUNE + 0, kTune, kController },
+    { "R2 Resistance", NFSU1_OPT_TRIGGERS_TUNE + 1, kTune, kController },
+    { "R2 Buzz", NFSU1_OPT_TRIGGERS_TUNE + 2, kTune, kController },
+    { "R2 Shift Kick", NFSU1_OPT_TRIGGERS_TUNE + 3, kTune, kController },
     { "All Speakers", NFSU1_OPT_SPEAKERS, kOffOn, kAudio },
     { "Speaker Test", NFSU1_OPT_SPEAKER_TEST, kTest, kAudio },
 };
 constexpr int kRowCount = (int)(sizeof kRows / sizeof kRows[0]);
+constexpr int kShownRows = 10;      /* at most, as Graphics has; Controller scrolls */
 
-bool row_shown(const Row &r) { return r.option < 0 || nfsu1_opt_shown(r.option); }
+/* Haptics, its strength, the effects and the drag shift point are kept by haptics_ps5.c, the trigger tune by
+ * triggers_ps5.c, the rest with the title's options (recomp_manual.c). The effects and the shift point are kept
+ * in percent; the menu works in indexes into kEffect / kShift. */
+constexpr int kTunes = 4;           /* L2 Resistance, R2 Resistance, R2 Buzz, R2 Shift Kick */
+template <size_t N> constexpr int steps(const char *const (&)[N]) { return (int)N; }
+int effect_of(int id)
+{
+    return id >= NFSU1_OPT_HAPTICS_EFFECT && id < NFSU1_OPT_HAPTICS_EFFECT + NFSU1_HAPTICS_EFFECTS
+         ? id - NFSU1_OPT_HAPTICS_EFFECT : -1;
+}
+int tune_of(int id)
+{
+    return id >= NFSU1_OPT_TRIGGERS_TUNE && id < NFSU1_OPT_TRIGGERS_TUNE + kTunes ? id - NFSU1_OPT_TRIGGERS_TUNE : -1;
+}
+int opt_get(int id)
+{
+    int e = effect_of(id), k = tune_of(id);
+    return id == NFSU1_OPT_HAPTICS ? nfsu1_haptics_option()
+         : id == NFSU1_OPT_HAPTICS_STRENGTH ? nfsu1_haptics_strength()
+         : e >= 0 ? std::clamp((nfsu1_haptics_effect(e) + 5) / 10, 0, steps(kEffect) - 1)
+         : id == NFSU1_OPT_DRAG_SHIFT ? std::clamp(nfsu1_haptics_drag_shift() - 85, 0, steps(kShift) - 1)
+         : k >= 0 ? std::clamp(nfsu1_triggers_tune(k), 0, steps(kTune) - 1) : nfsu1_opt_get(id);
+}
+int opt_steps(int id)
+{
+    return id == NFSU1_OPT_HAPTICS ? 2
+         : id == NFSU1_OPT_HAPTICS_STRENGTH ? steps(kStrength)
+         : effect_of(id) >= 0 ? steps(kEffect)
+         : id == NFSU1_OPT_DRAG_SHIFT ? steps(kShift)
+         : tune_of(id) >= 0 ? steps(kTune) : nfsu1_opt_steps(id);
+}
+void opt_set(int id, int v)
+{
+    int e = effect_of(id), k = tune_of(id);
+    if (id == NFSU1_OPT_HAPTICS) nfsu1_haptics_set_option(v);
+    else if (id == NFSU1_OPT_HAPTICS_STRENGTH) nfsu1_haptics_set_strength(v);
+    else if (e >= 0) nfsu1_haptics_set_effect(e, v * 10);
+    else if (id == NFSU1_OPT_DRAG_SHIFT) nfsu1_haptics_set_drag_shift(v + 85);
+    else if (k >= 0) nfsu1_triggers_set_tune(k, v);
+    else nfsu1_opt_set(id, v);
+}
+
+bool row_shown(const Row &r)
+{
+    return r.option < 0 || (r.option == NFSU1_OPT_HAPTICS ? nfsu1_haptics_option_shown()
+                            : r.option == NFSU1_OPT_HAPTICS_STRENGTH ? nfsu1_haptics_strength_shown()
+                            : effect_of(r.option) >= 0 ? nfsu1_haptics_strength_shown()
+                            /* used by the haptics cue and the R2 drag buzz; the env value wins and hides it */
+                            : r.option == NFSU1_OPT_DRAG_SHIFT
+                            ? !getenv("NFSU1_HAPTICS_DRAG_SHIFT")
+                              && (nfsu1_haptics_strength_shown() || nfsu1_opt_shown(NFSU1_OPT_TRIGGERS))
+                            : tune_of(r.option) >= 0
+                            ? nfsu1_triggers_tune_shown() && nfsu1_opt_shown(NFSU1_OPT_TRIGGERS)
+                            : nfsu1_opt_shown(r.option));
+}
+
+const char *row_label(const Row &r)
+{
+    const char *s = r.label ? r.label : nfsu1_haptics_effect_name(effect_of(r.option));
+    return s ? s : "?";
+}
 
 /* The rows of a tab this build shows, into out; their number. */
 int tab_rows(int tab, int *out)
@@ -170,6 +262,7 @@ bool s_hint_done;
 constexpr double kHintSeconds = 6.0;
 constexpr unsigned kFrontEndDraws = 200;
 int s_row;                          /* within the tab's shown rows */
+int s_first;                        /* the first of them drawn (a tab longer than kShownRows) */
 uint32_t s_prev;                    /* last buttons, for edges */
 double s_repeat_at;
 bool s_changed;
@@ -401,12 +494,12 @@ void change(const Row &r, int dir, double t)
         }
         return;
     }
-    int n = nfsu1_opt_steps(r.option);
-    int v = nfsu1_opt_get(r.option);
+    int n = opt_steps(r.option);
+    int v = opt_get(r.option);
     if (dir == 0) v = (v + 1) % n;
     else v = std::clamp(v + dir, 0, n - 1);
-    if (v != nfsu1_opt_get(r.option)) {
-        nfsu1_opt_set(r.option, v);
+    if (v != opt_get(r.option)) {
+        opt_set(r.option, v);
         s_changed = true;
         s_peek = r.option != NFSU1_OPT_PAUSE;
         /* The held frame was drawn with the old setting; a few new ones
@@ -452,7 +545,7 @@ void input(double t)
         do
             s_tab = (s_tab + (pressed & kR1 ? 1 : kTabCount - 1)) % kTabCount;
         while (!tab_shown(s_tab));
-        s_row = 0;
+        s_row = s_first = 0;
         s_news_scroll = 0.0f;
     }
     if (s_tab == kWhatsNew) {
@@ -638,6 +731,7 @@ void draw_menu_window()
     int most = 0;
     for (int k = 0; k < kTabCount; k++)
         most = std::max(most, tab_rows(k, rows));
+    most = std::min(most, kShownRows);
     const float area_h = most * (row_h + ImGui::GetStyle().ItemSpacing.y);
     if (s_tab == kWhatsNew) {
         /* Under the notes, where to write: issues and pull requests. */
@@ -657,38 +751,49 @@ void draw_menu_window()
         return;
     }
     int n = tab_rows(s_tab, rows);
-    for (int i = 0; i < n; i++) {
+    /* A tab longer than the window (Controller) scrolls with the selected row. */
+    s_first = std::max(std::min(s_first, s_row), s_row - most + 1);
+    s_first = std::max(0, std::min(s_first, n - most));
+    const int last = std::min(n, s_first + most);
+    for (int i = s_first; i < last; i++) {
         const Row &r = kRows[rows[i]];
         ImVec2 p = ImGui::GetCursorScreenPos();
         ImVec2 q(p.x + ImGui::GetContentRegionAvail().x, p.y + row_h);
         if (i == s_row)
             dl->AddRectFilled(ImVec2(p.x - 10.0f * s_ui, p.y), ImVec2(q.x + 10.0f * s_ui, q.y),
                               IM_COL32(255, 255, 255, 34), 6.0f * s_ui);
+        /* More rows above / below: a small arrow at the edge (winding as ImGui::RenderArrow). */
+        const float mx = (p.x + q.x) * 0.5f, a = 7.0f * s_ui, m = 2.0f * s_ui;
+        const ImU32 dim = ImGui::GetColorU32(ImGuiCol_TextDisabled);
+        if (i == s_first && s_first > 0)
+            dl->AddTriangleFilled(ImVec2(mx, p.y + m), ImVec2(mx - a, p.y + m + a), ImVec2(mx + a, p.y + m + a), dim);
+        if (i == last - 1 && last < n)
+            dl->AddTriangleFilled(ImVec2(mx, q.y - m), ImVec2(mx + a, q.y - m - a), ImVec2(mx - a, q.y - m - a), dim);
         float ty = p.y + (row_h - ImGui::GetTextLineHeight()) * 0.5f;
-        dl->AddText(ImVec2(p.x, ty), ImGui::GetColorU32(ImGuiCol_Text), r.label);
+        dl->AddText(ImVec2(p.x, ty), ImGui::GetColorU32(ImGuiCol_Text), row_label(r));
         Value value = {};
         if (r.option >= 0) {
             char text[80];
-            int v = nfsu1_opt_get(r.option);
+            int v = opt_get(r.option);
             snprintf(value.text, sizeof value.text, "%s", value_text(r, v, text, sizeof text));
             value.selected = i == s_row;
             value.less = v > 0;
-            value.more = v < nfsu1_opt_steps(r.option) - 1;
+            value.more = v < opt_steps(r.option) - 1;
         } else {
             snprintf(value.text, sizeof value.text, "%.0f s", kBenchSeconds);
         }
         if (i == s_row) {
             s_cur_min = ImVec2(p.x - 10.0f * s_ui, p.y);
             s_cur_max = ImVec2(q.x + 10.0f * s_ui, q.y);
-            s_cur_label = r.label;
+            s_cur_label = row_label(r);
             s_cur_value = value;
         }
         draw_value(dl, q.x, ty, value, ImGui::GetColorU32(i == s_row ? ImGuiCol_Text : ImGuiCol_TextDisabled));
         ImGui::Dummy(ImVec2(q.x - p.x, row_h));
     }
     /* Every tab as tall as the longest, so the window keeps its place. */
-    if (most > n)
-        ImGui::Dummy(ImVec2(1.0f, (most - n) * (row_h + ImGui::GetStyle().ItemSpacing.y)));
+    if (most > last - s_first)
+        ImGui::Dummy(ImVec2(1.0f, (most - (last - s_first)) * (row_h + ImGui::GetStyle().ItemSpacing.y)));
     ImGui::End();
 }
 

@@ -77,13 +77,17 @@ for file in "$sdk"/target/lib/*.so; do
     stubs+=("$file")
 done
 # --wrap: ps5/src/video_hz.c sees Mesa's VideoOut handle and its 119.88 Hz restore.
+# The feature objects are named too: input_ps5.c reaches them through strong hooks, and naming them keeps a
+# reintroduced weak hook (which never pulls an archive member) from dropping a feature silently.
 "$sdk/bin/prospero-lld" "${radv_linker_script[@]}" "${flags[@]}" \
     --version-script "$work/exports.map" --exclude-libs=ALL --no-dynamic-linker --gc-sections \
     --wrap=sceVideoOutOpen --wrap=sceVideoOutConfigureOutput \
     -e _start -o "$work/llvm-pie.elf" \
     "$build/CMakeFiles/nfsu1_start.dir/src/main_ps5.c.o" \
     "$build/CMakeFiles/nfsu1_start.dir/src/native_start.c.o" "$(find "$build/CMakeFiles/nfsu1_start.dir" -name vulkan_shim.c.o -print -quit)" "$work/obj/cpp-runtime.o" \
-    "$build/CMakeFiles/nfsu1_port.dir/src/port_menu.cpp.o" \
+    "$build/CMakeFiles/nfsu1_port.dir/src/port_menu.cpp.o" "$build/CMakeFiles/nfsu1_host.dir/src/gear_pulse_ps5.c.o" \
+    "$build/CMakeFiles/nfsu1_host.dir/src/haptics_ps5.c.o" "$build/CMakeFiles/nfsu1_host.dir/src/car_state_ps5.c.o" \
+    "$build/CMakeFiles/nfsu1_host.dir/src/triggers_ps5.c.o" \
     "$work/stubs/libSceAgc.so" "$work/stubs/libSceAgcDriver.so" \
     --start-group "$build/libnfsu1_game.a" "$build/libnfsu1_runtime.a" "$build/libnfsu1_host.a" "$build/libnfsu1_port.a" \
     "$root/build/sdl3/libSDL3.a" "$root/build/dav1d/obj/src/libdav1d.a" "${shaders[@]}" "${inputs[@]}" \

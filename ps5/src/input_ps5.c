@@ -18,9 +18,22 @@ extern int sceUserServiceGetInitialUser(int *);
 /* Public UserService ABI: four signed user IDs; unused entries are -1. */
 typedef struct { int user[4]; } LoginUsers;
 extern int sceUserServiceGetLoginUserIdList(LoginUsers *);
-/* gear_pulse_ps5.c: a knock at each gear change (absent from the host tests). */
-extern void nfsu1_gear_pulse_motors(unsigned port, uint8_t large, uint8_t small) __attribute__((weak));
-extern void nfsu1_gear_pulse_update(unsigned port, int handle, int menu_open) __attribute__((weak));
+/* Not weak: a weak reference does not pull an object out of a static archive,
+ * so a missing feature must be a link error. The host tests have stubs. */
+/* gear_pulse_ps5.c: a knock at each gear change. */
+extern void nfsu1_gear_pulse_motors(unsigned port, uint8_t large, uint8_t small);
+extern void nfsu1_gear_pulse_update(unsigned port, int handle, int menu_open);
+/* triggers_ps5.c: adaptive triggers. */
+extern void nfsu1_triggers_update(unsigned port, int handle, int connected, int menu_open, uint8_t r2);
+extern void nfsu1_triggers_release(unsigned port, int handle);
+extern void nfsu1_triggers_report(void);
+/* haptics_ps5.c: the actuators through AudioOut2; while they play, the motors get 0. */
+extern void nfsu1_haptics_bind(unsigned port, int user);
+extern int nfsu1_haptics_motors(unsigned port, unsigned large, unsigned small, const uint8_t legacy[2]);
+extern void nfsu1_haptics_update(unsigned port, int handle, int menu_open);
+extern void nfsu1_haptics_report(void);
+/* car_state_ps5.c: the port menu's state and NFSU1_CAR_TRACE. */
+extern void nfsu1_car_state_poll(int menu_open);
 #define PAD_PORTS 2
 #define INVALID_USER (-1)
 typedef struct {
@@ -33,6 +46,7 @@ static PadSlot slots[PAD_PORTS] = {
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 static uint64_t next_scan;
+static int exiting;                     /* set at exit: pads stay closed for good */
 static void (*host_filter)(void *, unsigned);
 /* Port menu (port_menu.cpp): while it is open, and until the buttons that
  * opened or closed it are released, the title sees no buttons from pad 1. */
@@ -142,10 +156,18 @@ static int script_apply(Nfsu1PadData *data)
     }
     return 1;
 }
+/* exit() leaves the USB host and executor threads running: without the latch
+ * their next poll reopens the pad and sends the race's trigger effects again. */
+static void input_exit(void)
+{
+    pthread_mutex_lock(&lock); exiting = 1; pthread_mutex_unlock(&lock);
+    nfsu1_ps5_input_shutdown();
+}
 static void init_services(void)
 {
     sceUserServiceInitialize(NULL);
     scePadInit();
+    atexit(input_exit);                 /* a clean exit leaves no trigger effect behind */
 }
 void xbox_InputInit(void) { pthread_once(&once, init_services); }
 void xbox_InputSetHostFilter(void (*filter)(void *, unsigned))
@@ -165,12 +187,14 @@ static void connection(PadSlot *slot, int connected)
         fprintf(stderr, "[pad] player %u %s\n", (unsigned)(slot-slots)+1,
                 connected ? "connected" : "disconnected");
         slot->connected = connected;
+        nfsu1_haptics_bind((unsigned)(slot-slots), connected ? slot->user : INVALID_USER);
     }
 }
 static void release(PadSlot *slot)
 {
     if (slot->handle >= 0) {
         const uint8_t stop[2] = {0,0};
+        nfsu1_triggers_release((unsigned)(slot - slots), slot->handle);
         scePadSetVibration(slot->handle, stop);
         if (slot->owned) scePadClose(slot->handle);
     }
@@ -204,7 +228,7 @@ static int contains(const LoginUsers *users, int user)
 static void scan_locked(void)
 {
     uint64_t now = now_ms();
-    if (now < next_scan) return;
+    if (exiting || now < next_scan) return;
     next_scan = now + 1000;
     LoginUsers users = {{-1,-1,-1,-1}};
     int listed = sceUserServiceGetLoginUserIdList(&users) >= 0;
@@ -260,8 +284,11 @@ DWORD xbox_InputGetState(DWORD port, XBOX_INPUT_STATE *state)
     pthread_mutex_lock(&lock);
     scan_locked();
     int ok = read_slot(&slots[port], &data);
-    if (ok && nfsu1_gear_pulse_update)
+    if (ok)
         nfsu1_gear_pulse_update(port, slots[port].handle, port == 0 && hold_menu);
+    nfsu1_triggers_update(port, slots[port].handle, ok, port == 0 && hold_menu, data.r2);
+    if (ok)
+        nfsu1_haptics_update(port, slots[port].handle, port == 0 && hold_menu);
     void (*filter)(void *, unsigned) = host_filter;
     if (port == 0 && script_apply(&data))
         ok = 1;
@@ -276,6 +303,10 @@ DWORD xbox_InputGetState(DWORD port, XBOX_INPUT_STATE *state)
         state->dwPacketNumber = ++slots[port].packet;
     }
     pthread_mutex_unlock(&lock);
+    if (port == 0) {                    /* outside the lock: these print */
+        nfsu1_car_state_poll(hold_menu);
+        nfsu1_haptics_report();
+    }
     if (ok && filter) filter(state, port);
     return ok ? ERROR_SUCCESS : ERROR_DEVICE_NOT_CONNECTED;
 }
@@ -303,9 +334,11 @@ DWORD xbox_InputSetState(DWORD port, const XBOX_VIBRATION *vibration)
     scan_locked();
     int rc = -1;
     if (read_slot(&slots[port], &data)) {
+        uint8_t title[2] = { motors[0], motors[1] };    /* the knock returns to these after a haptics fallback */
+        if (nfsu1_haptics_motors(port, vibration->wLeftMotorSpeed, vibration->wRightMotorSpeed, motors))
+            motors[0] = motors[1] = 0;
         rc = scePadSetVibration(slots[port].handle, motors);
-        if (nfsu1_gear_pulse_motors)
-            nfsu1_gear_pulse_motors(port, motors[0], motors[1]);
+        nfsu1_gear_pulse_motors(port, title[0], title[1]);
     }
     pthread_mutex_unlock(&lock);
     return rc >= 0 ? ERROR_SUCCESS : ERROR_DEVICE_NOT_CONNECTED;
@@ -341,8 +374,14 @@ uint32_t nfsu1_ps5_pad_buttons(void)
     xbox_InputInit();
     pthread_mutex_lock(&lock);
     scan_locked();
-    if (read_slot(&slots[0], &data)) b = data.buttons;
+    int ok = read_slot(&slots[0], &data);
+    if (ok) b = data.buttons;
+    /* Every presented frame, also while the title is held or loading: its own
+     * pad reads may stop then, and the open menu must still silence the pad. */
+    nfsu1_triggers_update(0, slots[0].handle, ok, hold_menu, data.r2);
+    if (ok) nfsu1_haptics_update(0, slots[0].handle, hold_menu);
     pthread_mutex_unlock(&lock);
+    nfsu1_triggers_report();            /* logs, so outside the lock */
     return b;
 }
 void nfsu1_ps5_pad_hold(int menu_open)

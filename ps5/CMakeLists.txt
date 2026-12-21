@@ -28,7 +28,7 @@ list(TRANSFORM runtime PREPEND "${RT}/")
 add_library(nfsu1_runtime STATIC ${runtime})
 add_library(nfsu1_game STATIC "${ROOT}/upstream/src/main.c" "${ROOT}/upstream/src/recomp_manual.c"
  "${ROOT}/upstream/src/nfsu1_extras.c" ${generated})
-add_library(nfsu1_host STATIC src/memory_ps5.c src/input_ps5.c src/pad_map.c src/audio_ps5.c src/audio_native.c src/port_ui.c src/sha256.c src/xbe_check.c src/hd_textures.c src/fmv_replace.c src/fmv_video.c src/disc_image.c src/ui_text.c src/screen_ps5.c src/video_hz.c src/prof_ps5.c src/gear_pulse_ps5.c)
+add_library(nfsu1_host STATIC src/memory_ps5.c src/input_ps5.c src/pad_map.c src/audio_ps5.c src/audio_native.c src/port_ui.c src/sha256.c src/xbe_check.c src/hd_textures.c src/fmv_replace.c src/fmv_video.c src/disc_image.c src/ui_text.c src/screen_ps5.c src/video_hz.c src/prof_ps5.c src/gear_pulse_ps5.c src/triggers_ps5.c src/haptics_ps5.c src/car_state_ps5.c)
 set(IMGUI "${CMAKE_CURRENT_SOURCE_DIR}/third_party/imgui")
 add_library(nfsu1_port STATIC src/port_menu.cpp "${IMGUI}/imgui.cpp" "${IMGUI}/imgui_draw.cpp"
  "${IMGUI}/imgui_tables.cpp" "${IMGUI}/imgui_widgets.cpp" "${IMGUI}/backends/imgui_impl_vulkan.cpp")

@@ -106,7 +106,7 @@ index ad4c36c..d44c6e0 100644
  
      g_esp = XBOX_STACK_TOP;
 diff --git a/src/recomp_manual.c b/src/recomp_manual.c
-index 04dc96a..8ec8db6 100644
+index 04dc96a..c494c98 100644
 --- a/src/recomp_manual.c
 +++ b/src/recomp_manual.c
 @@ -18,12 +18,16 @@
@@ -155,8 +155,7 @@ index 04dc96a..8ec8db6 100644
 +        int v = e ? atoi(e) : 60;
 +        s_fps = v == 30 || v == 120 ? v : 60;
 +        fprintf(stderr, "[fps] cap: %d (NFSU2_FPS_CAP)\n", s_fps);
-     }
--    return v;
++    }
 +    return s_fps;
 +}
 +#ifdef NFSU1_PS5
@@ -206,7 +205,8 @@ index 04dc96a..8ec8db6 100644
 +        fprintf(stderr, "[fps] %d fps on a %.3f Hz output%s\n", f, nfsu1_ps5_output_mhz / 1000.0,
 +                rate ? ", each flip >= 2 vblanks" : "");
 +        wsi_videoout_set_flip_rate(rate);
-+    }
+     }
+-    return v;
 +#endif
  }
  extern void nv2a_pb_trap_unlock(void);
@@ -609,7 +609,7 @@ index 04dc96a..8ec8db6 100644
  static void refl_changed(void)
  {
  #ifdef NFSU2_VULKAN
-@@ -683,6 +990,31 @@ static void refl_changed(void)
+@@ -683,6 +990,41 @@ static void refl_changed(void)
  #endif
  }
  
@@ -620,14 +620,24 @@ index 04dc96a..8ec8db6 100644
 +#define BLUR_SPREAD     0x0021C0B8u
 +static int s_blur = 2;                  /* 0 off, 1 low, 2 original */
 +static int s_vib_idx = 10;              /* vibration in 10% steps: 100% */
++static int s_trig = 1;                  /* adaptive triggers: on */
 +
 +#ifdef NFSU1_PS5
 +extern volatile int nfsu1_vibration_pct;   /* input_ps5.c: scales the pad's motors */
++extern volatile int nfsu1_triggers_on;     /* triggers_ps5.c */
++extern int nfsu1_triggers_allowed(void);   /* triggers_ps5.c: NFSU1_TRIGGERS is not 0 */
 +#endif
 +static void vib_changed(void)
 +{
 +#ifdef NFSU1_PS5
 +    nfsu1_vibration_pct = s_vib_idx * 10;
++#endif
++}
++
++static void trig_changed(void)
++{
++#ifdef NFSU1_PS5
++    nfsu1_triggers_on = s_trig && nfsu1_triggers_allowed();
 +#endif
 +}
 +
@@ -641,7 +651,7 @@ index 04dc96a..8ec8db6 100644
  #ifdef NFSU2_VULKAN
  static void scale_changed(void)
  {
-@@ -698,24 +1030,11 @@ static void picture_changed(void)
+@@ -698,24 +1040,11 @@ static void picture_changed(void)
  }
  #endif
  
@@ -664,12 +674,12 @@ index 04dc96a..8ec8db6 100644
  static void options_log(void)
  {
 +    static const char *const blur[3] = { "off", "low", "original" };
-+    fprintf(stderr, "[options] LOD distance %gx, motion blur %s, vibration %d%%\n", (double)s_lod_scale,
-+            blur[s_blur], s_vib_idx * 10);
++    fprintf(stderr, "[options] LOD distance %gx, motion blur %s, vibration %d%%, adaptive triggers %s\n",
++            (double)s_lod_scale, blur[s_blur], s_vib_idx * 10, s_trig ? "on" : "off");
  #ifdef NFSU2_VULKAN
      fprintf(stderr, "[options] car reflections %s, resolution scale %d%%%s, anti-aliasing %s,"
              " anisotropic %dx, square pixels %s\n",
-@@ -733,10 +1052,25 @@ void nfsu1_options_load(void)
+@@ -733,10 +1062,27 @@ void nfsu1_options_load(void)
      FILE *f = fopen(NFSU1_OPTIONS_FILE, "r");
      int i;
  
@@ -692,10 +702,12 @@ index 04dc96a..8ec8db6 100644
 +                int v = atoi(line + 10);
 +                s_vib_idx = v < 0 ? 0 : v > 100 ? 10 : (v + 5) / 10;
 +            }
++            else if (!strncmp(line, "triggers=", 9))
++                s_trig = line[9] == '1';
              else if (!strncmp(line, "fxaa=", 5))
                  s_fxaa = line[5] != '0';
              else if (!strncmp(line, "square=", 7))
-@@ -747,9 +1081,33 @@ void nfsu1_options_load(void)
+@@ -747,9 +1093,33 @@ void nfsu1_options_load(void)
                      if (s_aniso_lvl[i] == a)
                          s_aniso_idx = i;
              }
@@ -730,7 +742,7 @@ index 04dc96a..8ec8db6 100644
                      if (s_scale_pct[i] == pct) {
                          s_scale_idx = i;
                          s_scale_saved = 1;
-@@ -758,7 +1116,13 @@ void nfsu1_options_load(void)
+@@ -758,7 +1128,14 @@ void nfsu1_options_load(void)
          }
          fclose(f);
      }
@@ -741,10 +753,11 @@ index 04dc96a..8ec8db6 100644
      refl_changed();
 +    blur_changed();
 +    vib_changed();
++    trig_changed();
  #ifdef NFSU2_VULKAN
      {
          const char *e = getenv("RECOMP_GL_SCALE");
-@@ -766,7 +1130,7 @@ void nfsu1_options_load(void)
+@@ -766,7 +1143,7 @@ void nfsu1_options_load(void)
              /* RECOMP_GL_SCALE stays in charge until the option is changed;
               * the row shows the nearest step. */
              double k = strtod(e, NULL), best = 1e9;
@@ -753,7 +766,7 @@ index 04dc96a..8ec8db6 100644
                  double d = fabs(k * 100.0 - s_scale_pct[i]);
                  if (d < best) { best = d; s_scale_idx = i; }
              }
-@@ -786,131 +1150,234 @@ static void options_save(void)
+@@ -786,131 +1163,312 @@ static void options_save(void)
          fprintf(stderr, "[options] cannot write " NFSU1_OPTIONS_FILE "\n");
          return;
      }
@@ -761,7 +774,7 @@ index 04dc96a..8ec8db6 100644
 +    fprintf(f, "reflections=%d\nmotion_blur=%d\nvibration=%d\nlod=%d\n", s_refl, s_blur, s_vib_idx * 10,
 +            s_lod_pct[s_lod_idx]);
 +#ifdef NFSU1_PS5
-+    fprintf(f,"audio_spread=%d\n",s_audio_spread);
++    fprintf(f,"audio_spread=%d\ntriggers=%d\n",s_audio_spread,s_trig);
 +    for(int i=0;i<nfsu1_port_lang_count();i++){
 +        int k=nfsu1_port_lang_kind(i);
 +        fprintf(f,"%s_lang=%d\n",nfsu1_port_lang_kind_name(k),nfsu1_port_lang_choice(k));
@@ -831,8 +844,9 @@ index 04dc96a..8ec8db6 100644
 +#ifdef NFSU1_PS5
 +    case NFSU1_OPT_SPEAKER_TEST: return 10;
 +    case NFSU1_OPT_VIBRATION: return 11;
++    case NFSU1_OPT_TRIGGERS: return nfsu1_triggers_allowed() ? 2 : 0;
 +#else
-+    case NFSU1_OPT_VIBRATION: return 0;
++    case NFSU1_OPT_VIBRATION: case NFSU1_OPT_TRIGGERS: return 0;
 +    case NFSU1_OPT_TEXT_LANG: case NFSU1_OPT_VOICE_LANG: case NFSU1_OPT_MUSIC:
 +    case NFSU1_OPT_SPEAKERS: case NFSU1_OPT_SPEAKER_TEST: return 0;
 +#endif
@@ -861,6 +875,7 @@ index 04dc96a..8ec8db6 100644
 +    case NFSU1_OPT_LOD: return s_lod_idx;
 +    case NFSU1_OPT_BLUR: return s_blur;
 +    case NFSU1_OPT_VIBRATION: return s_vib_idx;
++    case NFSU1_OPT_TRIGGERS: return s_trig;
 +    case NFSU1_OPT_FPS: {
 +        int fps[3], n = fps_values(fps), i;
 +        for (i = 0; i < n; i++)
@@ -902,6 +917,7 @@ index 04dc96a..8ec8db6 100644
 +    case NFSU1_OPT_LOD: s_lod_idx = v; lod_changed(); break;
 +    case NFSU1_OPT_BLUR: s_blur = v; blur_changed(); break;
 +    case NFSU1_OPT_VIBRATION: s_vib_idx = v; vib_changed(); break;
++    case NFSU1_OPT_TRIGGERS: s_trig = v; trig_changed(); break;
 +    case NFSU1_OPT_FPS: {
 +        int fps[3], n = fps_values(fps);
 +        if (v >= 0 && v < n) {
@@ -932,7 +948,8 @@ index 04dc96a..8ec8db6 100644
 +const char *nfsu1_opt_lang_text(int id, int v, char *buf, unsigned cap)
 +{
 +    unsigned n = 0;
-+
+ 
+-static void opt_row_text(uint32_t screen, int i)
 +    if (!cap)
 +        return "";
 +    buf[0] = 0;
@@ -966,8 +983,7 @@ index 04dc96a..8ec8db6 100644
 +#endif
 +    return buf;
 +}
- 
--static void opt_row_text(uint32_t screen, int i)
++
 +int nfsu1_opt_shown(int id)
  {
 -    fe_set_text(screen, s_name_obj[i], s_rows[i].label);
@@ -992,24 +1008,7 @@ index 04dc96a..8ec8db6 100644
 +    options_log();
 +}
 +#endif
- 
--    sub_000C2A70_gen();
--    for (i = 0; i < N_ROWS; i++) {
--        int row = ROW_FIRST + i;
--        PUSH32(esp, 0);                     /* no select button */
--        PUSH32(esp, 1);                     /* value text */
--        PUSH32(esp, (uint32_t)row);
--        ecx = screen;
--        PUSH32(esp, 0x000C2A99u);
--        sub_000C1D30();                     /* thiscall, pops its 3 */
--        PUSH32(esp, 0);                     /* arrows, not -/+ */
--        PUSH32(esp, (uint32_t)row);
--        ecx = screen;
--        PUSH32(esp, 0x000C2AB3u);
--        sub_000C1E10();                     /* thiscall, pops its 2 */
--        MEM32(screen + 0x3Cu + 4u * (uint32_t)(row - 1)) = ROW_HANDLER_VA + (uint32_t)i;
--        opt_row_text(screen, i);
--    }
++
 +/* ── The gear, for a knock at each change (gear_pulse_ps5.c) ─────────
 + *
 + * The player car's rumble update (sub_000377B0, thiscall) starts the title's
@@ -1029,13 +1028,97 @@ index 04dc96a..8ec8db6 100644
 +static int guest_object(uint32_t p)
 +{
 +    return (p >= 0x00010000u && p < 0x04000000u) || (p >= 0x80000000u && p < 0x84000000u);
++}
++
++#ifdef NFSU1_PS5
++/* ── Car feedback for the pad (ps5/src/car_feedback.h) ─────────────────
++ *
++ * Read only, on the guest thread (addresses statically from the XBE): the
++ * car manager [0x265AF4] has the human cars at +0x28 (count at +0x1C) and
++ * steps their rumble update in that order, so car[0] is player 1's. With two
++ * human cars its player object [car+0x18] must also have pad index 0 at +8;
++ * with one that check is skipped: on a PS5 it never held in a single-player
++ * race. The race state [[0x265B18]] 7 or 11 leaves the world unstepped
++ * (pause); in 5, 6 and 10 the title mutes its own car rumble (0x302FE), so
++ * do we. rpm at +0x3E0; the title divides it by [[car+0x20]+0x1F8] for its
++ * engine rumble, taken as the car's top rpm. None of this needs the game's
++ * own Vibration. */
++#include "car_feedback.h"
++extern uint64_t recomp_now_ns(void);    /* win32_compat.c */
++Nfsu1CarFeedback nfsu1_car_feedback;
++#define CAR_MANAGER 0x00265AF4u
++#define RACE_STATE  0x00265B18u
++static uint32_t s_fb_frames;
++static int s_fb_told;
++
++/* Each race frame. */
++static void car_feedback_frame(void)
++{
++    Nfsu1CarFeedback *f = &nfsu1_car_feedback;
++    uint32_t mgr = MEM32(CAR_MANAGER), car = 0, humans = 0, player, state = MEM32(RACE_STATE), eng;
++    float top;
++
++    if (guest_object(mgr) && (humans = MEM32(mgr + 0x1Cu)) > 0)
++        car = MEM32(mgr + 0x28u);
++    if (!guest_object(car) || (humans > 1 && (!guest_object(player = MEM32(car + 0x18u)) || MEM32(player + 8u) != 0))) {
++        if (!s_fb_told && ++s_fb_frames == 600) {
++            s_fb_told = 1;
++            player = guest_object(car) ? MEM32(car + 0x18u) : 0;
++            fprintf(stderr, "[car] race without player 1's car at [0x265AF4]+0x28: pad feedback idle"
++                    " (humans %u car 0x%08X player 0x%08X pad %d)\n", humans, car, player,
++                    guest_object(player) ? (int)MEM32(player + 8u) : -1);
++        }
++        return;
++    }
++    if (guest_object(state)) {
++        uint32_t s = MEM32(state);
++        if (s == 5 || s == 6 || s == 7 || s == 10 || s == 11)
++            return;                     /* paused, or no car rumble in the title either */
++    }
++    eng = MEM32(car + 0x20u);
++    top = guest_object(eng) ? MEMF(eng + 0x1F8u) : 0.0f;
++    f->limiter = top > 1000.0f && top < 20000.0f ? top : 6900.0f;
++    f->rpm = MEMF(car + 0x3E0u);
++    f->drag = MEM8(0x00273784u) != 0;
++    f->gear = (int32_t)MEM32(car + 0x3D8u);
++    f->car_ns = recomp_now_ns();
++    f->car_count++;
++}
++
++/* Every title rumble call (effect, pad, intensity), for whoever wants it. */
++static void car_feedback_fx(void)
++{
++    Nfsu1CarFeedback *f = &nfsu1_car_feedback;
++    uint32_t id = MEM32(esp + 4);
+ 
+-    sub_000C2A70_gen();
+-    for (i = 0; i < N_ROWS; i++) {
+-        int row = ROW_FIRST + i;
+-        PUSH32(esp, 0);                     /* no select button */
+-        PUSH32(esp, 1);                     /* value text */
+-        PUSH32(esp, (uint32_t)row);
+-        ecx = screen;
+-        PUSH32(esp, 0x000C2A99u);
+-        sub_000C1D30();                     /* thiscall, pops its 3 */
+-        PUSH32(esp, 0);                     /* arrows, not -/+ */
+-        PUSH32(esp, (uint32_t)row);
+-        ecx = screen;
+-        PUSH32(esp, 0x000C2AB3u);
+-        sub_000C1E10();                     /* thiscall, pops its 2 */
+-        MEM32(screen + 0x3Cu + 4u * (uint32_t)(row - 1)) = ROW_HANDLER_VA + (uint32_t)i;
+-        opt_row_text(screen, i);
++    if (id < NFSU1_CAR_FX) {
++        f->fx_last[id] = MEMF(esp + 12);
++        f->fx_pad[id] = MEM32(esp + 8);
++        f->fx_count[id]++;
+     }
  }
++#endif
  
 -/* Row input (thiscall, the message, ret 4), as sub_000C0C90: left/right
 - * step the value (wrapping), then the texts and the arrow sound. */
 -static void opt_row_input(int i)
-+static void race_feedback(void)
- {
+-{
 -    uint32_t screen = ecx, msg = MEM32(esp + 4);
 -    const OptRow *o = &s_rows[i];
 -
@@ -1056,7 +1139,12 @@ index 04dc96a..8ec8db6 100644
 -        PUSH32(esp, ROW_HANDLER_VA);
 -        sub_000DDD60();
 -        esp += 8;
++static void race_feedback(void)
++{
 +    uint32_t car = s_car_sim;
++#ifdef NFSU1_PS5
++    car_feedback_frame();
++#endif
 +    if (!guest_object(car)) {
 +        nfsu1_car_gear = -1;
 +        return;
@@ -1072,18 +1160,20 @@ index 04dc96a..8ec8db6 100644
 -static void opt_row_input_2(void) { opt_row_input(2); }
 -static void opt_row_input_3(void) { opt_row_input(3); }
 -static void opt_row_input_4(void) { opt_row_input(4); }
--#endif
 +extern void sub_00132270_gen(void);
 +void sub_00132270(void)
 +{
 +    if (MEM32(esp) == 0x0003782Eu && guest_object(esi))
 +        s_car_sim = esi;
++#ifdef NFSU1_PS5
++    car_feedback_fx();
+ #endif
 +    sub_00132270_gen();
 +}
  
  /* Race render (cdecl, no arguments): cube-face views off for the call. */
  void sub_00016050(void)
-@@ -918,6 +1385,7 @@ void sub_00016050(void)
+@@ -918,6 +1476,7 @@ void sub_00016050(void)
      uint8_t keep[6];
      int n;
  
@@ -1091,16 +1181,21 @@ index 04dc96a..8ec8db6 100644
      if (s_refl) {
          sub_00016050_gen();
          return;
-@@ -951,6 +1419,8 @@ static uint32_t s_menu_size_user;       /* bits the slider last stored */
+@@ -951,6 +1510,13 @@ static uint32_t s_menu_size_user;       /* bits the slider last stored */
  void sub_00016460(void)
  {
      uint32_t v = MEM32(NFSU1_MENU_SIZE);
-+    if (MEM32(NFSU1_GAMEFLOW_STATE) != 6)
++    if (MEM32(NFSU1_GAMEFLOW_STATE) != 6) {
 +        s_car_sim = 0;                  /* out of the race: its car is gone (gear pulse) */
++#ifdef NFSU1_PS5
++        s_fb_frames = 0;
++        s_fb_told = 0;
++#endif
++    }
      int previous = s_ui_aspect_active;
      float f;
  
-@@ -1063,7 +1533,7 @@ void sub_0011BC20(void)
+@@ -1063,7 +1629,7 @@ void sub_0011BC20(void)
  #define MAIN_MSG_LOAD       0xFEDCBA03u     /* dialog B's Load */
  #define LOGIN_MSG_YES       0x12312300u
  #define LOGIN_STATE_LIST    0x000BD7E0u
@@ -1109,7 +1204,7 @@ index 04dc96a..8ec8db6 100644
  
  enum { AL_OFF, AL_MAIN, AL_LIST, AL_CONFIRM };
  static int s_al_stage, s_al_checked;
-@@ -1074,7 +1544,7 @@ static char s_al_name[32];              /* newest save's profile */
+@@ -1074,7 +1640,7 @@ static char s_al_name[32];              /* newest save's profile */
   * many there are. */
  static int autoload_find_save(void)
  {
@@ -1118,7 +1213,7 @@ index 04dc96a..8ec8db6 100644
      char dir[600], sub[700], path[800];
      struct dirent *u, *s, *f;
      DIR *du, *ds, *df;
-@@ -1089,7 +1559,7 @@ static int autoload_find_save(void)
+@@ -1089,7 +1655,7 @@ static int autoload_find_save(void)
      if (!(du = opendir(game)))
          return 0;
      while ((u = readdir(du))) {                 /* UDATA, any case */
@@ -1127,7 +1222,7 @@ index 04dc96a..8ec8db6 100644
              continue;
          snprintf(dir, sizeof dir, "%s/%s/45410047", game, u->d_name);
          if (!(ds = opendir(dir)))
-@@ -1277,15 +1747,7 @@ recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
+@@ -1277,15 +1843,7 @@ recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
       * if (xbox_va == 0x000ABCDE) return fixed_sub_000ABCDE;
       */
  
