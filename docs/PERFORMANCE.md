@@ -117,12 +117,16 @@ Read, not measured: the PS5_Mesa commits after the pinned one change memory hand
 4. **Car skins and wheels in HD.** The game composites car skins (512x512) and wheel atlases at run time
    in P8, so their indices exist in no file on the disc and an HD pack cannot key them. A dump of the
    composed skin (`NFSU1_HD_P8=1` + `NFSU1_HD_DUMP`) works for one car, paint and vinyl at a time.
-5. **Fog.** The vertex program epilogue uses `oFog.x`, but 35 of the 51 race vertex programs logged
-   write only `oFog.w`, so most of the world is drawn without the game's distance fog. A candidate fix
-   (read `oFog.w` when `.x` is never written) darkens distant buildings as expected on the host, but
-   which component the real NV2A uses is not verified against hardware or xemu, so it is not in this PR.
-6. **Reflection shimmer.** Some flicker in the car reflections near street lamps was seen in play; not
-   investigated.
+5. **Fog (`RECOMP_FOG_X=1`, off by default).** The vertex program epilogue uses `oFog.x`, but 35 of the 51 race
+   vertex programs logged write only `oFog.w`, so most of the world is drawn without the game's distance
+   fog. In xemu (`vsh-prog.c`, `fog_mask_str`, changed to "mimic observed hardware behavior") a write to
+   `oFog` under any mask puts the first component of the source, after its swizzle, in `.x`. With
+   `RECOMP_FOG_X=1` the translation does the same. In the 13 different vertex programs kept from our host runs
+   every fog source is replicated (`R3.wwww * R2.wwww`, `v4.wwww`), so `.x` and `.w` of the result are
+   the same number. Not compared with an Xbox or xemu frame of the same place, hence off.
+6. **Reflection shimmer.** Street-lamp glints in the glare streaks flickered as the car moved, because
+   the streak taps fell between thin glints; `RECOMP_FLARE_GLARE_PREFILTER` (on with the glare) fixes
+   that. Other shimmer in the car reflections was not investigated.
 
 The measurement tools (per-frame breakdown, GPU timestamps, sampling profiler with a report script, and
 the scripted console run harness) and the experiment code can be offered separately if the maintainers

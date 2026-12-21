@@ -20,9 +20,62 @@ static uint64_t fnv(const unsigned char *p,size_t n)
     for (size_t i=0;i<n;i++) hash=(hash^p[i])*UINT64_C(0x100000001b3);
     return hash;
 }
-/* argv[1]: "invalid" (bad manifest), "preload" (NFSU1_HD_PRELOAD=1), "p8" (NFSU1_HD_P8=1), or none. */
+/* "patch": tools/test.py wrote an hdpatch (Python hashlib) beside NFSU1_HD_DIR; records 0x1111 and
+ * 0x2222 share one encrypted NHD1 file, 0x3333 is a release file of an early patch and 0x4444 is damaged:
+ * both come from the release's own pack, as does 0x5555, which the patch does not have. */
+static int patch_mode(void)
+{
+    unsigned char s[5][8];
+    for (int r=0;r<5;r++) for (int k=0;k<8;k++) s[r][k]=(unsigned char)(10*r+k+1);
+    NfsHdPixels info;
+    const NfsHdTexture *t=nfsu1_hd_find(s[1],12,4,4,8,0x2222);     /* the record the file was not made with */
+    assert(t);
+    void *p=nfsu1_hd_load(t,&info);
+    assert(p && info.color==0 && info.bytes==256);
+    for (unsigned k=0;k<256;k++) assert(((unsigned char *)p)[k]==(unsigned char)(k*7));
+    free(p);
+    assert(nfsu1_hd_find(s[0],12,4,4,8,0x1111));
+    assert((t=nfsu1_hd_find(s[2],12,4,4,8,0x3333)) && (p=nfsu1_hd_load(t,&info)) && info.bytes==256);
+    free(p);
+    assert((t=nfsu1_hd_find(s[3],12,4,4,8,0x4444)) && t->file[0]=='d' && (p=nfsu1_hd_load(t,&info)));
+    free(p);
+    assert((t=nfsu1_hd_find(s[4],12,4,4,8,0x5555)) && t->file[0]=='d');
+    unsigned char other[8]={0};
+    assert(!nfsu1_hd_find(other,12,4,4,8,0x1111));
+    puts("HD patch: opened by the original in hand, shared file, damaged file refused, the release's art for the rest");
+    return 0;
+}
+static unsigned progress_calls;
+static void progress(unsigned percent) { assert(percent<=100); progress_calls++; }
+/* argv[1]: "invalid" (bad manifest), "preload" (NFSU1_HD_PRELOAD=1), "p8" (NFSU1_HD_P8=1), "patch",
+ * "prepare <game folder>" (the whole patch at the start; tools/test.py checks the files), or none. */
 int main(int argc,char **argv)
 {
+    if (argc>1 && !strcmp(argv[1],"patch")) return patch_mode();
+    if (argc>2 && !strcmp(argv[1],"prepare")) {
+        uint32_t mb=nfsu1_hd_patch_prepare(argv[2],progress);
+        printf("HD prepare: progress %u, needs %u MB\n",progress_calls,mb);
+        const char *pre=getenv("NFSU1_HD_PRELOAD");
+        if (pre && !strcmp(pre,"1") && nfsu1_hd_count()) {
+            for (int i=0;i<2000 && !nfsu1_hd_preload_done();i++) nanosleep(&(struct timespec){0,1000000},NULL);
+            assert(nfsu1_hd_preload_done());
+            /* once on the GPU the copies in RAM go, and a file is read from the disk again */
+            unsigned in_ram=0;
+            NfsHdPixels info;uint32_t first;
+            unsigned char had[8]={0};
+            assert(nfsu1_hd_count()<=8);
+            for (uint32_t i=0;i<nfsu1_hd_count();i++) if (nfsu1_hd_resident(i,&info,&first)) { had[i]=1; in_ram++; }
+            for (uint32_t i=0;i<nfsu1_hd_count();i++) nfsu1_hd_drop_resident(i);
+            for (uint32_t i=0;i<nfsu1_hd_count();i++) {
+                assert(!nfsu1_hd_resident(i,&info,&first));
+                void *p=had[i] ? nfsu1_hd_load(nfsu1_hd_entry(i),&info) : NULL;
+                assert(!had[i] || p);
+                free(p);
+            }
+            printf("HD prepare: %u of %u in RAM, dropped\n",in_ram,nfsu1_hd_count());
+        }
+        return 0;
+    }
     const unsigned char source[8]={1,2,3,4,5,6,7,8};
     const unsigned char source2[16]={9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9};
     /* P8 4x4: 16 indices, then a 2-entry palette (the record's key covers both). */
@@ -75,12 +128,15 @@ int main(int argc,char **argv)
     assert(found && found->width==8 && found2 && found2->width==8);
     NfsHdPixels info;
     if (preload) {
-        for (int i=0;i<2000 && nfsu1_hd_preloaded()<1;i++) nanosleep(&(struct timespec){0,1000000},NULL);
-        assert(nfsu1_hd_preloaded()==1);         /* the NHD2 file only */
+        for (int i=0;i<2000 && nfsu1_hd_preloaded()<3;i++) nanosleep(&(struct timespec){0,1000000},NULL);
+        assert(nfsu1_hd_preloaded()==3);         /* NHD2, NHD1 and the P8 record sharing the NHD1 file */
         char path[256];snprintf(path,sizeof path,NFS_HD_ROOT "/%s",entries[1].file);remove(path);
+        snprintf(path,sizeof path,NFS_HD_ROOT "/%s",entries[0].file);remove(path);
         void *ram=nfsu1_hd_load(found2,&info);
         assert(ram && info.color==0x0C && info.levels==2 && info.bytes==40 && !memcmp(ram,bc+24,40));free(ram);
-        puts("HD preload: NHD2 served from RAM after its file was removed");
+        ram=nfsu1_hd_load(found,&info);
+        assert(ram && info.color==0 && info.levels==1 && info.bytes==256 && !memcmp(ram,image+16,256));free(ram);
+        puts("HD preload: NHD2 and NHD1 served from RAM after their files were removed");
         return 0;
     }
     assert(!nfsu1_hd_find(source,12,8,4,8,0x1234));
