@@ -4,32 +4,39 @@
 #include "sha256.h"
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stddef.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <time.h>
+#include <unistd.h>
 
 _Static_assert(sizeof(NfsHdTexture) == 84, "HD manifest record ABI");
 #ifndef NFS_HD_ROOT
 #define NFS_HD_ROOT "/app0/hd"
 #endif
 #define DUMP_MIN_TEXELS (128*128)
+/* The pack kept outside the app (NFSU1_HD_DIR) and the release's own art (NFS_HD_ROOT) in one list
+ * sorted by sample_hash; for the same texture the pack's record comes first. */
 static NfsHdTexture *entries;
+static unsigned char *released;                  /* per record: 1 its file is in NFS_HD_ROOT, 0 in root */
 static uint32_t count;
 static int initialized;
-static char root[256];
+static char root[256];                           /* the outside pack's folder */
 /* NFSU1_HD_PRELOAD=1: a background thread reads every pack file (NHD2 and the
  * NHD1 UI art) into RAM once, so a texture first seen in a menu or a race costs a
  * memcpy, not a disk read (a 2048x2048 NHD1 read in the frame = 180 ms spike on
- * a PS5). Records sharing a file share one copy. */
+ * a PS5). Records sharing a file share one copy (names are content hashes, so across folders too). */
 typedef struct { void *pixels; NfsHdPixels info; uint32_t first; } Resident;  /* first: record that owns the file */
 static Resident *resident;
 static uint32_t resident_count;
 static int resident_done;
 static void *read_pixels(const NfsHdTexture *t,NfsHdPixels *info);
+static int shadowed(uint32_t i);
 
 static void *preload(void *unused)
 {
@@ -39,11 +46,12 @@ static void *preload(void *unused)
         NfsHdPixels info;
         void *p;
         uint32_t j;
-        for (j=0;j<i && (strcmp(entries[j].file,entries[i].file) || entries[j].width!=entries[i].width
-                         || entries[j].height!=entries[i].height);j++) ;
+        if (shadowed(i)) continue;
+        for (j=0;j<i && (!resident[j].pixels || strcmp(entries[j].file,entries[i].file)
+                         || entries[j].width!=entries[i].width || entries[j].height!=entries[i].height);j++) ;
         resident[i].first=j;
-        if (j<i) {                       /* same file as an earlier record: share it */
-            if (!(p=__atomic_load_n(&resident[j].pixels,__ATOMIC_ACQUIRE))) continue;
+        if (j<i) {                       /* same file as an earlier record in RAM: share it */
+            p=resident[j].pixels;
             resident[i].info=resident[j].info;
             __atomic_store_n(&resident[i].pixels,p,__ATOMIC_RELEASE);
             __atomic_add_fetch(&resident_count,1,__ATOMIC_RELAXED);
@@ -72,24 +80,36 @@ const void *nfsu1_hd_resident(uint32_t i,NfsHdPixels *info,uint32_t *first)
     *first=resident[i].first;
     return resident[i].pixels;
 }
+void nfsu1_hd_drop_resident(uint32_t i)
+{
+    if (!resident || i>=count || !nfsu1_hd_preload_done()) return;
+    if (resident[i].first==i) free(resident[i].pixels);
+    resident[i].pixels=NULL;
+}
 
 /* HD patch (tools/hdpatch): <hd>patch/ beside the hd folder holds the pack
  * with every file XORed with SHAKE-256 keyed by the original texture it replaces. All files open
  * at the start from the game's texture files (nfsu1_hd_patch_prepare); one that did not opens the
  * first time the game shows that texture, as the bytes in hand are the key. Each is checked
  * against its SHA-256 and written into the hd folder. An hd folder from anything else (an older
- * pack, prepare-disc) is kept as hd.bak-<time>, never deleted. */
+ * pack, prepare-disc) is kept as hd.bak-<time>, never deleted. The release's own art is not in a
+ * patch: it comes from NFS_HD_ROOT, as does a texture whose patched file does not open. */
 #define PATCH_DOMAIN "reUndr hdpatch 1"        /* with its NUL: hdpatch.py DOMAIN */
 #define PATCH_FILE_MAX (64u<<20)
-enum { PATCH_NONE=0, PATCH_DISC=1, PATCH_BASE=2 };
+#define PATCH_LISTED 64                         /* records named in the log when they do not open */
+#define PATCH_SPARE (100u<<20)                  /* left free on the disk for saves and caches */
+enum { PATCH_NONE=0, PATCH_DISC=1, PATCH_RELEASE=2 };   /* 2 only in early patches: left to the release (init) */
 typedef struct { uint8_t wrap[32],sha[32]; uint32_t size,from; } PatchRecord;
 _Static_assert(sizeof(PatchRecord)==72,"hdpatch index record ABI");
-static PatchRecord *patch;
+static PatchRecord *patch;                      /* index.bin's rows, then (init) one per entry */
 static uint32_t patch_count;
-static unsigned char *patch_state;              /* per record: 0 not tried, 1 file in place, 2 cannot */
+static unsigned char *patch_state;              /* per entry: 0 not tried, 1 file in place, 2 cannot */
+static int patch_unwritten;                     /* files that opened but could not be written */
+static uint64_t patch_room;                     /* bytes the patch needs when the disk has fewer, else 0 */
 static char patch_dir[256];
 static char patch_id[65];                       /* sha256 of index.bin: hd/hdpatch.id, hd/hdpatch.done */
 static pthread_mutex_t patch_lock=PTHREAD_MUTEX_INITIALIZER;
+static int walking;                             /* nfsu1_hd_patch_prepare reads the game files: a miss there is no texture on screen */
 
 #define ROL64(v,n) ((n) ? ((v)<<(n) | (v)>>(64-(n))) : (v))
 static void keccak(uint64_t s[25])
@@ -166,6 +186,26 @@ static int exists(const char *dir,const char *name)
     return !stat(path,&st);
 }
 
+/* Bytes the patch's files take on hd's disk (each once, in whole blocks) when they do not fit, else 0.
+ * state: patch_state, to leave out files already in place; NULL for a new hd folder. */
+static uint64_t patch_lacks_room(const PatchRecord *r,const unsigned char *state,uint32_t n)
+{
+    struct statvfs v;
+    uint64_t need=PATCH_SPARE;
+    int fd=open(patch_dir,O_RDONLY),known=fd>=0 && !fstatvfs(fd,&v) && v.f_frsize;
+    if (fd>=0) close(fd);
+    if (!known) { fprintf(stderr,"[HD] patch: free space unknown (errno %d)\n",errno); return 0; }  /* a failed write is still caught */
+    for (uint32_t i=0;i<n;i++) {
+        uint32_t j=0;
+        if (r[i].from!=PATCH_DISC || (state && state[i]==1)) continue;
+        while (j<i && (r[j].from!=PATCH_DISC || memcmp(r[j].sha,r[i].sha,32))) j++;
+        if (j==i) need+=((uint64_t)r[i].size+v.f_frsize-1)/v.f_frsize*v.f_frsize;
+    }
+    return (uint64_t)v.f_bavail*v.f_frsize<need ? need : 0;
+}
+
+static NfsHdTexture *load_manifest(const char *dir,uint32_t *records);
+
 static void patch_setup(const char *hd)
 {
     char path[400],id[65],old[65]={0};
@@ -190,11 +230,16 @@ static void patch_setup(const char *hd)
         snprintf(from,sizeof from,"%s/manifest.bin",patch_dir);
         void *manifest=read_whole(from,&msize);
         if (!manifest) { fprintf(stderr,"[HD] patch: %s missing, hd folder left as it is\n",from); free(index); return; }
-        /* the header checks init() makes: a manifest it would refuse leaves the pack where it is */
-        const uint32_t *mh=manifest;
-        if (msize<16 || memcmp(mh,"NHDX",4) || mh[1]!=1 || mh[2]!=index[2] || mh[2]>4096
-            || mh[3]!=sizeof(NfsHdTexture) || msize!=16+(size_t)mh[2]*sizeof(NfsHdTexture)) {
+        /* a manifest init() would refuse leaves the pack where it is */
+        uint32_t records=0;
+        NfsHdTexture *read=load_manifest(patch_dir,&records);
+        free(read);
+        if (!read || records!=index[2]) {
             fprintf(stderr,"[HD] patch: %s does not match its index, hd folder left as it is\n",from);
+            free(manifest); free(index); return;
+        }
+        if ((patch_room=patch_lacks_room((const PatchRecord *)(index+4),NULL,index[2]))!=0) {
+            fprintf(stderr,"[HD] patch: needs %llu MB free, hd folder left as it is\n",(unsigned long long)(patch_room>>20));
             free(manifest); free(index); return;
         }
         /* only a pack is moved aside: a folder with its manifest or an earlier patch's id */
@@ -226,8 +271,6 @@ static void patch_setup(const char *hd)
     }
     snprintf(patch_id,sizeof patch_id,"%s",id);
     patch_count=index[2];
-    patch_state=calloc(patch_count,1);
-    if (!patch_state) { free(index); return; }
     patch=malloc(patch_count*sizeof *patch);
     if (patch) memcpy(patch,index+4,patch_count*sizeof *patch);
     free(index);
@@ -238,12 +281,12 @@ static int patch_open(uint32_t i,const void *source,const void *tail,uint32_t ta
     const PatchRecord *r=&patch[i];
     const char *name=entries[i].file;
     char path[400],from[400];
+    int quiet=__atomic_load_n(&walking,__ATOMIC_RELAXED);    /* at the start: one summary, not a line a file */
     snprintf(path,sizeof path,"%s/%s",root,name);
     FILE *f=fopen(path,"rb");
     if (f) { fclose(f); return 1; }                  /* opened on an earlier start, or by another record */
-    if ((r->from!=PATCH_DISC && r->from!=PATCH_BASE) || r->size>PATCH_FILE_MAX) return 0;
-    if (r->from==PATCH_BASE) snprintf(from,sizeof from,"%s/%s",NFS_HD_ROOT,name);
-    else snprintf(from,sizeof from,"%s/files/%s",patch_dir,name);
+    if (r->from!=PATCH_DISC || r->size>PATCH_FILE_MAX) return 0;
+    snprintf(from,sizeof from,"%s/files/%s",patch_dir,name);
     struct timespec t0,t1;
     clock_gettime(CLOCK_MONOTONIC,&t0);
     size_t size=0;
@@ -251,20 +294,25 @@ static int patch_open(uint32_t i,const void *source,const void *tail,uint32_t ta
     int ok=0;
     if (!data || size!=r->size) goto out;
     Nfsu1Sha256 c;
-    if (r->from==PATCH_DISC) {
-        uint8_t key[32];
-        nfsu1_sha256_init(&c);
-        nfsu1_sha256_update(&c,PATCH_DOMAIN,sizeof PATCH_DOMAIN);
-        nfsu1_sha256_update(&c,source,bytes-tail_bytes);
-        if (tail_bytes) nfsu1_sha256_update(&c,tail,tail_bytes);
-        nfsu1_sha256_final(&c,key);
-        for (int k=0;k<32;k++) key[k]^=r->wrap[k];  /* a file shared by records: keyed by one of them */
-        shake_xor(key,name,data,size);
-    }
+    uint8_t key[32];
+    nfsu1_sha256_init(&c);
+    nfsu1_sha256_update(&c,PATCH_DOMAIN,sizeof PATCH_DOMAIN);
+    nfsu1_sha256_update(&c,source,bytes-tail_bytes);
+    if (tail_bytes) nfsu1_sha256_update(&c,tail,tail_bytes);
+    nfsu1_sha256_final(&c,key);
+    for (int k=0;k<32;k++) key[k]^=r->wrap[k];      /* a file shared by records: keyed by one of them */
+    shake_xor(key,name,data,size);
     nfsu1_sha256_init(&c); nfsu1_sha256_update(&c,data,size); nfsu1_sha256_final(&c,sum);
-    if (memcmp(sum,r->sha,32)) { fprintf(stderr,"[HD] patch: %s does not open with this disc\n",name); goto out; }
-    if (!(ok=write_whole(path,data,size))) { fprintf(stderr,"[HD] patch: cannot write %s\n",path); goto out; }
-    /* at the start, or (a fallback) on the renderer thread the first time a texture shows: its cost is logged */
+    if (memcmp(sum,r->sha,32)) {
+        if (!quiet) fprintf(stderr,"[HD] patch: %s does not open with this disc\n",name);
+        goto out;
+    }
+    if (!(ok=write_whole(path,data,size))) {
+        if (!patch_unwritten++) fprintf(stderr,"[HD] patch: cannot write %s (errno %d)\n",path,errno);
+        goto out;
+    }
+    if (quiet) goto out;
+    /* a fallback, on the renderer thread the first time a texture shows: its cost is logged */
     clock_gettime(CLOCK_MONOTONIC,&t1);
     fprintf(stderr,"[HD] patch: opened %s %u KB %.1f ms\n",name,(unsigned)(size>>10),
             (t1.tv_sec-t0.tv_sec)*1e3+(t1.tv_nsec-t0.tv_nsec)/1e6);
@@ -287,16 +335,41 @@ static int patch_ready(uint32_t i,const void *source,const void *tail,uint32_t t
     return s==1;
 }
 
-static FILE *open_manifest(const char *dir)
+/* The records of dir/manifest.bin, or NULL: none, or not one this reads. */
+static NfsHdTexture *load_manifest(const char *dir,uint32_t *records)
 {
     char path[320];
-    snprintf(root,sizeof root,"%s",dir);
-    snprintf(path,sizeof path,"%s/manifest.bin",root);
-    return fopen(path,"rb");
+    uint32_t header[4];
+    snprintf(path,sizeof path,"%s/manifest.bin",dir);
+    FILE *f=fopen(path,"rb");
+    if (!f) return NULL;
+    NfsHdTexture *data=NULL;
+    if (fread(header,sizeof header,1,f)!=1 || memcmp(header,"NHDX",4)
+        || header[1]!=1 || !header[2] || header[2]>4096 || header[3]!=sizeof(NfsHdTexture)) goto bad;
+    data=calloc(header[2],sizeof *data);
+    if (!data || fread(data,sizeof *data,header[2],f)!=header[2] || fgetc(f)!=EOF) goto bad;
+    for (uint32_t i=0;i<header[2];i++) {
+        NfsHdTexture *t=&data[i];
+        if (!t->width || !t->height || t->width>4096 || t->height>4096
+            || (uint64_t)t->width*t->height>8u*1024u*1024u
+            || !memchr(t->file,0,sizeof t->file) || !t->file[0]
+            || strlen(t->file)!=37 || (strcmp(t->file+32,".rgba") && strcmp(t->file+32,".dxtc"))
+            || (i && t->sample_hash<data[i-1].sample_hash)) goto bad;
+        for (unsigned k=0;k<32;k++) {
+            unsigned char c=(unsigned char)t->file[k];
+            if (!((c>='0' && c<='9') || (c>='a' && c<='f'))) goto bad;
+        }
+    }
+    fclose(f);
+    *records=header[2];
+    return data;
+bad:
+    fprintf(stderr,"[HD] %s is not a manifest this version reads, not used\n",path);
+    free(data); fclose(f);
+    return NULL;
 }
 
 static int preparing;                            /* nfsu1_hd_patch_prepare: preload waits for it */
-static int walking;                              /* ... and reads the game files: a miss there is no texture on screen */
 static void start_preload(void)
 {
     static int started;
@@ -310,48 +383,84 @@ static void start_preload(void)
     }
 }
 
+/* Record i never shows: a record before it has the same key and its file. */
+static int shadowed(uint32_t i)
+{
+    const NfsHdTexture *t=&entries[i];
+    for (uint32_t j=i;j-- && entries[j].sample_hash==t->sample_hash;)
+        if (!memcmp(&entries[j],t,offsetof(NfsHdTexture,width)) && entries[j].hash_lo==t->hash_lo && entries[j].hash_hi==t->hash_hi
+            && (!patch || __atomic_load_n(&patch_state[j],__ATOMIC_ACQUIRE)==1)) return 1;
+    return 0;
+}
+
+/* path is the very file of the patch's row, by size and SHA-256 */
+static int is_patch_file(const char *path,const PatchRecord *r)
+{
+    size_t size=0;
+    uint8_t sum[32];
+    Nfsu1Sha256 c;
+    void *data=read_whole(path,&size);
+    if (!data) return 0;
+    nfsu1_sha256_init(&c); nfsu1_sha256_update(&c,data,size); nfsu1_sha256_final(&c,sum);
+    free(data);
+    return size==r->size && !memcmp(sum,r->sha,32);
+}
+
 static void init(void)
 {
-    uint32_t header[4];
-    FILE *f=NULL;
     initialized = 1;
     const char *enabled = getenv("NFSU1_HD");
     if (enabled && !strcmp(enabled,"0")) return;
-    /* NFSU1_HD_DIR holds a pack kept outside the app; it comes first. */
+    /* NFSU1_HD_DIR holds a pack kept outside the app; the release's art fills in what it lacks. */
     const char *outside=getenv("NFSU1_HD_DIR");
-    if (outside && *outside) { patch_setup(outside); f=open_manifest(outside); }
-    if (!f) f=open_manifest(NFS_HD_ROOT);
-    if (!f) return;
-    if (fread(header,sizeof header,1,f)!=1 || memcmp(header,"NHDX",4)
-        || header[1]!=1 || !header[2] || header[2]>4096 || header[3]!=sizeof(NfsHdTexture)) {
-        fclose(f); return;
+    NfsHdTexture *pack=NULL,*own;
+    uint32_t packs=0,owns=0,a=0,b=0;
+    int patched=0;                               /* the pack came from a patch, whether or not hdpatch/ is still there */
+    if (outside && *outside && strcmp(outside,NFS_HD_ROOT)) {
+        patch_setup(outside);
+        snprintf(root,sizeof root,"%s",outside);
+        pack=load_manifest(root,&packs);
+        patched=pack && exists(root,"hdpatch.id");
     }
-    NfsHdTexture *data = calloc(header[2],sizeof *data);
-    if (!data) { fclose(f); return; }
-    if (fread(data,sizeof *data,header[2],f)!=header[2] || fgetc(f)!=EOF) {
-        free(data); fclose(f); return;
-    }
-    fclose(f);
-    for (uint32_t i=0;i<header[2];i++) {
-        NfsHdTexture *t=&data[i];
-        if (!t->width || !t->height || t->width>4096 || t->height>4096
-            || (uint64_t)t->width*t->height>8u*1024u*1024u
-            || !memchr(t->file,0,sizeof t->file) || !t->file[0]
-            || strlen(t->file)!=37 || (strcmp(t->file+32,".rgba") && strcmp(t->file+32,".dxtc"))
-            || (i && t->sample_hash<data[i-1].sample_hash)) {
-            free(data); return;
-        }
-        for (unsigned k=0;k<32;k++) {
-            unsigned char c=(unsigned char)t->file[k];
-            if (!((c>='0' && c<='9') || (c>='a' && c<='f'))) { free(data); return; }
-        }
-    }
-    entries=data; count=header[2];
-    fprintf(stderr,"[HD] Loaded %u texture fingerprints\n",count);
-    if (patch && (patch_count!=count || !outside || strcmp(root,outside))) {
+    own=load_manifest(NFS_HD_ROOT,&owns);
+    if (patch && patch_count!=packs) {
         fprintf(stderr,"[HD] patch: index does not match the manifest, not used\n");
         free(patch); patch=NULL;
     }
+    PatchRecord *rows=patch;
+    entries=calloc(packs+owns+1,sizeof *entries);
+    released=calloc(packs+owns+1,1);
+    patch_state=calloc(packs+owns+1,1);
+    if (rows) patch=calloc(packs+owns+1,sizeof *patch);
+    if (!entries || !released || !patch_state || (rows && !patch) || !(packs+owns)) {
+        free(entries); free(released); free(patch_state); free(patch); free(rows); free(pack); free(own);
+        entries=NULL; released=NULL; patch_state=NULL; patch=NULL;
+        return;
+    }
+    while (a<packs || b<owns) {
+        if (b==owns || (a<packs && pack[a].sample_hash<=own[b].sample_hash)) {
+            /* hdpatch/ was deleted: a record it never opened must not hide the release's */
+            if (patched && !rows && !exists(root,pack[a].file)) { a++; continue; }
+            /* an early patch's copy of a release file, written by an older version of the game: it would
+             * hide the art of the installed release. Any other file there is the player's and stays. */
+            if (rows && rows[a].from==PATCH_RELEASE) {
+                char copy[400];
+                snprintf(copy,sizeof copy,"%s/%s",root,pack[a].file);
+                if (is_patch_file(copy,&rows[a])) remove(copy);
+                if (!exists(root,pack[a].file)) { a++; continue; }
+            }
+            entries[count]=pack[a];
+            if (rows) patch[count]=rows[a];
+            a++;
+        } else {
+            entries[count]=own[b++];
+            released[count]=1; patch_state[count]=1;
+        }
+        count++;
+    }
+    free(pack); free(own); free(rows);
+    if (patched) { setenv("NFSU1_HD_PRELOAD","1",0); setenv("NFSU1_HD_P8","1",0); }   /* what a full pack needs */
+    fprintf(stderr,"[HD] Loaded %u texture fingerprints, %u from the pack, %u from the release\n",count,count-owns,owns);
     if (!preparing) start_preload();
 }
 
@@ -397,8 +506,9 @@ static const NfsHdTexture *find(const void *source,const void *tail,uint32_t tai
             for (uint32_t k=0;k<tail_bytes;k++) hash=(hash^q[k])*UINT64_C(0x100000001b3);
             hashed=1;
         }
-        if (hash==((uint64_t)t->hash_hi<<32 | t->hash_lo))
-            return !patch || patch_ready(i,source,tail,tail_bytes,bytes) ? t : NULL;
+        /* a patched record that does not open leaves the texture to the release's, if it has one */
+        if (hash==((uint64_t)t->hash_hi<<32 | t->hash_lo)
+            && (!patch || patch_ready(i,source,tail,tail_bytes,bytes))) return t;
     }
     if (!walking) dump(source,bytes,tail,tail_bytes,color,w,h,sample_hash);
     return NULL;
@@ -487,7 +597,7 @@ static void prepare_texture(const uint8_t *src,uint32_t n,const uint8_t *tail,ui
 {
     for (uint32_t i=0;i<count;i++) {
         const NfsHdTexture *t=&entries[i];
-        if (t->color!=color || t->source_w!=w || t->source_h!=h || t->source_bytes<4) continue;
+        if (patch_state[i] || t->color!=color || t->source_w!=w || t->source_h!=h || t->source_bytes<4) continue;
         if (tail ? t->source_bytes!=n+tail_bytes : t->source_bytes>n) continue;
         find(src,tail,tail_bytes,color,w,h,t->source_bytes,sampled(src,tail ? n : t->source_bytes));
     }
@@ -584,7 +694,7 @@ static int prepare_walk(const char *dir,int depth,char (*paths)[400],int *count_
     return 1;
 }
 
-void nfsu1_hd_patch_prepare(const char *game,void (*progress)(unsigned percent))
+uint32_t nfsu1_hd_patch_prepare(const char *game,void (*progress)(unsigned percent))
 {
     preparing=1;
     if (!initialized) init();
@@ -594,7 +704,13 @@ void nfsu1_hd_patch_prepare(const char *game,void (*progress)(unsigned percent))
         snprintf(path,sizeof path,"%s/hdpatch.done",root);
         FILE *f=fopen(path,"rb");
         if (f) { if (fread(done,1,64,f)!=64) done[0]=0; fclose(f); }
-        if (strcmp(done,patch_id)) {
+        for (uint32_t i=0;i<count;i++)           /* files opened on an earlier start */
+            if (!patch_state[i] && exists(root,entries[i].file)) patch_state[i]=1;
+        if (strcmp(done,patch_id) && (patch_room=patch_lacks_room(patch,patch_state,count))!=0) {
+            /* opening began earlier and the disk is full now: play with the files that are there */
+            fprintf(stderr,"[HD] patch: needs %llu MB free to go on, not opened\n",(unsigned long long)(patch_room>>20));
+            for (uint32_t i=0;i<count;i++) if (!patch_state[i]) patch_state[i]=2;
+        } else if (strcmp(done,patch_id)) {
             enum { MAX_FILES=8192 };
             struct timespec t0,t1;
             clock_gettime(CLOCK_MONOTONIC,&t0);
@@ -602,7 +718,7 @@ void nfsu1_hd_patch_prepare(const char *game,void (*progress)(unsigned percent))
             int files=0,step=0;
             char (*paths)[400]=malloc(MAX_FILES*sizeof *paths);
             int walked=paths && prepare_walk(game,0,paths,&files,MAX_FILES,&total);
-            walking=1;
+            __atomic_store_n(&walking,1,__ATOMIC_RELAXED);
             if (progress) progress(0);
             for (int i=0;i<files;i++) {
                 struct stat st;
@@ -612,24 +728,35 @@ void nfsu1_hd_patch_prepare(const char *game,void (*progress)(unsigned percent))
                 if (progress && (int)percent!=step) progress((unsigned)(step=(int)percent));
             }
             free(paths);
-            for (uint32_t i=0;i<count;i++)       /* release copies need no key: /app0/hd */
-                if (patch[i].from==PATCH_BASE) patch_ready(i,NULL,NULL,0,0);
             uint32_t opened=0,need=0;
             for (uint32_t i=0;i<count;i++) {
-                if (patch[i].from==PATCH_NONE) continue;
+                if (patch[i].from!=PATCH_DISC) continue;
                 need++;
-                opened+=__atomic_load_n(&patch_state[i],__ATOMIC_ACQUIRE)==1;
+                opened+=patch_state[i]==1;
             }
             clock_gettime(CLOCK_MONOTONIC,&t1);
             fprintf(stderr,"[HD] patch: %u of %u records opened at the start from %d game files, %.1f s\n",
                     opened,need,files,(t1.tv_sec-t0.tv_sec)+(t1.tv_nsec-t0.tv_nsec)/1e9);
-            /* a record still closed (another disc revision) is tried again when the game shows it */
-            walking=0;
+            uint32_t closed=0;
+            for (uint32_t i=0;i<count;i++) {
+                const NfsHdTexture *t=&entries[i];
+                if (patch[i].from!=PATCH_DISC || patch_state[i]==1 || ++closed>PATCH_LISTED) continue;
+                fprintf(stderr,"[HD] patch: not opened: %s (%ux%u, format %02X, %s)\n",t->file,t->source_w,t->source_h,t->color,
+                        patch_state[i] ? "its file did not open or could not be written" : "its original is not on this disc");
+            }
+            if (closed>PATCH_LISTED) fprintf(stderr,"[HD] patch: ... and %u more not opened\n",closed-PATCH_LISTED);
+            if (patch_unwritten) {
+                fprintf(stderr,"[HD] patch: %d files could not be written, tried again at the next start\n",patch_unwritten);
+                patch_room=patch_lacks_room(patch,patch_state,count);
+            }
+            /* a record whose original was not found is tried again when the game shows it */
+            __atomic_store_n(&walking,0,__ATOMIC_RELAXED);
             /* done only once the game files were read: a folder not there yet (USB) tries again next start */
-            if (walked && files && opened && !write_whole(path,patch_id,64)) fprintf(stderr,"[HD] patch: cannot write %s\n",path);
+            if (walked && files && opened && !patch_unwritten && !write_whole(path,patch_id,64)) fprintf(stderr,"[HD] patch: cannot write %s\n",path);
         }
     }
     start_preload();
+    return (uint32_t)(patch_room>>20);
 }
 
 static uint32_t levels_bytes(uint32_t color,uint32_t w,uint32_t h,uint32_t levels)
@@ -647,7 +774,7 @@ static void *read_pixels(const NfsHdTexture *t,NfsHdPixels *info)
     char path[320];
     uint32_t header[6],full=1;
     void *pixels=NULL;
-    snprintf(path,sizeof path,"%s/%s",root,t->file);
+    snprintf(path,sizeof path,"%s/%s",released[t-entries] ? NFS_HD_ROOT : root,t->file);
     FILE *f=fopen(path,"rb");
     if (!f) return NULL;
     while ((t->width>t->height ? t->width : t->height)>>full) full++;

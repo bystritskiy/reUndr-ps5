@@ -23,16 +23,20 @@ const NfsHdTexture *nfsu1_hd_find_p8(const void *indices, uint32_t w, uint32_t h
 void *nfsu1_hd_load(const NfsHdTexture *texture, NfsHdPixels *info);
 /* A patch beside the hd folder (tools/hdpatch) opens whole here, before the game runs, from the
  * texture packs of the game folder; progress (may be NULL) gets 0..100 while it reads them.
- * Once done (hd/hdpatch.done) it returns at once. Then preload (NFSU1_HD_PRELOAD=1) starts. */
-void nfsu1_hd_patch_prepare(const char *game, void (*progress)(unsigned percent));
+ * Once done (hd/hdpatch.done) it returns at once. Then preload (NFSU1_HD_PRELOAD=1) starts.
+ * Returns the MB the patch needs free when the disk has less (it is then not opened), else 0. */
+uint32_t nfsu1_hd_patch_prepare(const char *game, void (*progress)(unsigned percent));
 /* Records whose file is held in RAM so far (NFSU1_HD_PRELOAD=1; NHD1 and NHD2). */
 uint32_t nfsu1_hd_preloaded(void);
-/* Once preload has read the whole pack (nfsu1_hd_preload_done), record i's pixels in RAM, not copied: they stay for
- * the run (NULL: not in RAM). *first is the record whose file they are, i itself or an earlier record that shares
+/* Once preload has read the whole pack (nfsu1_hd_preload_done), record i's pixels in RAM, not copied, until
+ * nfsu1_hd_drop_resident (NULL: not in RAM). *first is the record whose file they are, i itself or an earlier record that shares
  * the file. nv2a_vk.c makes an image of each record on the GPU from these (NFSU1_HD_GPU). */
 int nfsu1_hd_preload_done(void);
 uint32_t nfsu1_hd_count(void);
 uint32_t nfsu1_hd_index(const NfsHdTexture *texture);
 const NfsHdTexture *nfsu1_hd_entry(uint32_t i);
 const void *nfsu1_hd_resident(uint32_t i, NfsHdPixels *info, uint32_t *first);
+/* Frees record i's pixels in RAM: only when no record that shares them (first) needs them any more.
+ * Same thread as nfsu1_hd_resident and nfsu1_hd_load. */
+void nfsu1_hd_drop_resident(uint32_t i);
 #endif

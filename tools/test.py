@@ -43,12 +43,15 @@ for name,sources in [('port_ui',['ps5/src/port_ui.c']),('xbe_check',['ps5/src/xb
             h=0xcbf29ce484222325
             for c in b: h=((h^c)*0x100000001b3)&(2**64-1)
             return h
-        src=[bytes(10*r+k+1 for k in range(8)) for r in range(4)]
+        src=[bytes(10*r+k+1 for k in range(8)) for r in range(5)]
         names=['a'*32+'.rgba','a'*32+'.rgba','b'*32+'.rgba','c'*32+'.rgba']
         image=b'NHD1'+struct.pack('<III',8,8,256)+bytes(k*7&255 for k in range(256))
         (fixture/names[2]).write_bytes(image)
         recs=b''.join(struct.pack('<9I48s',12,4,4,8,0x1111*(r+1),8,8,fnv(src[r])&0xffffffff,fnv(src[r])>>32,names[r].encode()) for r in range(4))
         (top/'hdpatch/manifest.bin').write_bytes(struct.pack('<4sIII',b'NHDX',1,4,84)+recs)
+        (fixture/('d'*32+'.rgba')).write_bytes(image)    # the release's own pack: records 0x3333, 0x4444, 0x5555
+        (fixture/'manifest.bin').write_bytes(struct.pack('<4sIII',b'NHDX',1,3,84)+b''.join(struct.pack('<9I48s',12,4,4,8,0x1111*(r+1),8,8,
+            fnv(src[r])&0xffffffff,fnv(src[r])>>32,(names[2] if r==2 else 'd'*32+'.rgba').encode()) for r in (2,3,4)))
         pad=lambda r:hashlib.shake_256(key(src[r])+names[r].encode()).digest(len(image))
         enc=lambda r:bytes(x^y for x,y in zip(image,pad(r)))
         (top/'hdpatch/files'/names[0]).write_bytes(enc(0))
@@ -64,9 +67,17 @@ for name,sources in [('port_ui',['ps5/src/port_ui.c']),('xbe_check',['ps5/src/xb
             baks=sorted(top.glob('hd.bak-*'))
             assert len(baks)==1 and (baks[0]/'old.txt').read_text()=='previous pack',baks
             assert (top/'hd/fmv/na_boot.fmv').read_bytes()==b'movie' and not (baks[0]/'fmv').exists()
-            assert (top/'hd'/names[0]).read_bytes()==image==(top/'hd'/names[2]).read_bytes() and not (top/'hd'/names[3]).exists()
+            assert (top/'hd'/names[0]).read_bytes()==image and not (top/'hd'/names[2]).exists() and not (top/'hd'/names[3]).exists()
             assert (top/'hd/manifest.bin').read_bytes()==(top/'hdpatch/manifest.bin').read_bytes()
             assert (top/'hd/hdpatch.id').read_text().upper()==hashlib.sha256((top/'hdpatch/index.bin').read_bytes()).hexdigest().upper()
+            if run==1: (top/'hd'/names[2]).write_bytes(image)   # copied by an older version: goes, the release's shows
+        (top/'hd'/names[2]).write_bytes(image+b'x')      # not that copy: the player's own file stays
+        result=subprocess.run([str(binary),'prepare',str(top/'not-mounted')],capture_output=True,text=True,timeout=25,env=env)
+        print(result.stdout+result.stderr,end='');result.check_returncode()
+        assert (top/'hd'/names[2]).read_bytes()==image+b'x';(top/'hd'/names[2]).unlink()
+        shutil.rmtree(top/'hdpatch')                     # deleted to save space: what never opened still comes from the release
+        result=subprocess.run([str(binary),'patch'],capture_output=True,text=True,timeout=25,env=env)
+        print(result.stdout+result.stderr,end='');result.check_returncode()
         print('HD patch: previous hd kept once, files opened once and kept')
         # the whole patch at the start: a game folder whose texture packs (TPK) are read as nfs_assets.py reads them
         import sys;sys.path.insert(0,str(root/'tools'));import nfs_assets
@@ -100,30 +111,49 @@ for name,sources in [('port_ui',['ps5/src/port_ui.c']),('xbe_check',['ps5/src/xb
         srcs=[(0x0C,dxt,dxt),(0x0B,p8+pal,p8),(0x0E,lz,lz),(0x0C,b'release only',b'release only')]
         plain=[b'NHD1'+struct.pack('<III',8,8,256)+bytes((k*(r+3))&255 for k in range(256)) for r in range(4)]
         names=[('%032x.rgba'%(r+1)) for r in range(4)]
-        order=sorted(range(4),key=lambda r:sampled(srcs[r][2]))
-        recs=b''.join(struct.pack('<9I48s',srcs[r][0],4,4,len(srcs[r][1]),sampled(srcs[r][2]),8,8,fnv(srcs[r][1])&0xffffffff,fnv(srcs[r][1])>>32,names[r].encode()) for r in order)
-        (top/'hdpatch/manifest.bin').write_bytes(struct.pack('<4sIII',b'NHDX',1,4,84)+recs)
+        record=lambda r,name:struct.pack('<9I48s',srcs[r][0],4,4,len(srcs[r][1]),sampled(srcs[r][2]),8,8,fnv(srcs[r][1])&0xffffffff,fnv(srcs[r][1])>>32,name.encode())
+        order=sorted(range(3),key=lambda r:sampled(srcs[r][2]))
+        recs=b''.join(record(r,names[r]) for r in order)
+        (top/'hdpatch/manifest.bin').write_bytes(struct.pack('<4sIII',b'NHDX',1,3,84)+recs)
         for r in range(3):
             pad=hashlib.shake_256(key(srcs[r][1])+names[r].encode()).digest(len(plain[r]))
             (top/'hdpatch/files'/names[r]).write_bytes(bytes(x^y for x,y in zip(plain[r],pad)))
+        # the release's pack: a texture the patch lacks, and its own art for one the patch has (the patch's shows)
         (fixture/names[3]).write_bytes(plain[3])
-        (top/'hdpatch/index.bin').write_bytes(struct.pack('<4sIII',b'NHDP',1,4,72)+b''.join(
-            bytes(32)+hashlib.sha256(plain[r]).digest()+struct.pack('<II',len(plain[r]),2 if r==3 else 1) for r in order))
+        (fixture/'manifest.bin').write_bytes(struct.pack('<4sIII',b'NHDX',1,2,84)
+            +b''.join(record(r,names[3]) for r in sorted((0,3),key=lambda r:sampled(srcs[r][2]))))
+        (top/'hdpatch/index.bin').write_bytes(struct.pack('<4sIII',b'NHDP',1,3,72)+b''.join(
+            bytes(32)+hashlib.sha256(plain[r]).digest()+struct.pack('<II',len(plain[r]),1) for r in order))
         env=dict(os.environ,NFSU1_HD_DIR=str(top/'hd'))
         result=subprocess.run([str(binary),'prepare',str(top/'not-mounted')],capture_output=True,text=True,timeout=25,env=env)
         print(result.stdout+result.stderr,end='');result.check_returncode()
         assert not (top/'hd/hdpatch.done').exists(),'done without reading the game'   # a USB folder not there yet
+        assert '0 of 3 records opened' in result.stderr and result.stderr.count('not opened: ')==3,result.stderr
+        assert '2 of 5 in RAM' in result.stdout,result.stdout   # the release's two, the patch's files are not there
         for run in (1,2):
             result=subprocess.run([str(binary),'prepare',str(top/'game')],capture_output=True,text=True,timeout=25,env=env)
             print(result.stdout+result.stderr,end='');result.check_returncode()
-            assert all((top/'hd'/names[r]).read_bytes()==plain[r] for r in range(4)),'a file did not open at the start'
+            assert all((top/'hd'/names[r]).read_bytes()==plain[r] for r in range(3)),'a file did not open at the start'
+            assert not (top/'hd'/names[3]).exists() and '4 of 5 in RAM' in result.stdout,result.stdout   # not the release's hidden record
+            assert ('3 of 3 records opened' in result.stderr)==(run==1) and 'patch: opened ' not in result.stderr,result.stderr
             assert (top/'hd/hdpatch.done').read_text()==(top/'hd/hdpatch.id').read_text()
             assert ('HD prepare: progress 0' in result.stdout)==(run==2),result.stdout   # the second start does not read the game
-        print('HD prepare: DXT, P8 and JDLZ textures and a release copy open at the start; the second start waits for nothing')
-        # a patch whose manifest does not match its index (3 records, index 4): the pack stays, no walk
+        print('HD prepare: DXT, P8 and JDLZ textures open at the start beside the release art; the second start waits for nothing')
+        # a patch larger than the free space: said so, the pack stays, nothing is read
+        big=out/'hd-bigpatch';shutil.rmtree(big,ignore_errors=True);(big/'hdpatch').mkdir(parents=True);(big/'hd').mkdir()
+        (big/'hd/manifest.bin').write_bytes(b'an older pack')
+        (big/'hdpatch/manifest.bin').write_bytes(struct.pack('<4sIII',b'NHDX',1,4096,84)+recs[:84]*4096)
+        (big/'hdpatch/index.bin').write_bytes(struct.pack('<4sIII',b'NHDP',1,4096,72)+b''.join(
+            bytes(32)+struct.pack('<I28xII',i,0xffffffff,1) for i in range(4096)))
+        result=subprocess.run([str(binary),'prepare',str(top/'game')],capture_output=True,text=True,timeout=25,env=dict(os.environ,NFSU1_HD_DIR=str(big/'hd')))
+        print(result.stdout+result.stderr,end='');result.check_returncode()
+        assert 'progress 0, needs 0 MB' not in result.stdout and 'HD prepare: progress 0' in result.stdout and 'MB free' in result.stderr
+        assert (big/'hd/manifest.bin').read_bytes()==b'an older pack' and not list(big.glob('hd.bak-*'))
+        print('HD patch: not enough free space leaves the pack as it is')
+        # a patch whose manifest does not match its index (2 records, index 3): the pack stays, no walk
         bad=out/'hd-badpatch';shutil.rmtree(bad,ignore_errors=True);shutil.copytree(top/'hdpatch',bad/'hdpatch');(bad/'hd').mkdir()
         (bad/'hd/manifest.bin').write_bytes(b'an older pack')
-        (bad/'hdpatch/manifest.bin').write_bytes(struct.pack('<4sIII',b'NHDX',1,3,84)+recs[:3*84])
+        (bad/'hdpatch/manifest.bin').write_bytes(struct.pack('<4sIII',b'NHDX',1,2,84)+recs[:2*84])
         result=subprocess.run([str(binary),'prepare',str(top/'game')],capture_output=True,text=True,timeout=25,env=dict(os.environ,NFSU1_HD_DIR=str(bad/'hd')))
         print(result.stdout+result.stderr,end='');result.check_returncode()
         assert (bad/'hd/manifest.bin').read_bytes()==b'an older pack' and not list(bad.glob('hd.bak-*')) and not (bad/'hd/hdpatch.id').exists()

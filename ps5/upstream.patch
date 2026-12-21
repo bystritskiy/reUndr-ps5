@@ -1896,7 +1896,7 @@ index 8cbe820..a67c86c 100644
          VirtualFree(g_span_base, g_span_size, MEM_RELEASE);
          g_span_base = NULL;
 diff --git a/xboxrecomp/src/nv2a_gl/gl_vsh.c b/xboxrecomp/src/nv2a_gl/gl_vsh.c
-index 921b2ac..9456bcc 100644
+index 921b2ac..a4054fe 100644
 --- a/xboxrecomp/src/nv2a_gl/gl_vsh.c
 +++ b/xboxrecomp/src/nv2a_gl/gl_vsh.c
 @@ -19,6 +19,7 @@
@@ -1907,20 +1907,21 @@ index 921b2ac..9456bcc 100644
  #include "gl_vsh.h"
  
  #include <stdarg.h>
-@@ -125,6 +126,20 @@ static void write_masked(Out *o, const char *dst, uint32_t mask, const char *val
+@@ -125,6 +126,21 @@ static void write_masked(Out *o, const char *dst, uint32_t mask, const char *val
      emit(o, "        %s%s = (%s)%s;\n", dst, m, val, m);
  }
  
-+/* NV2A: a write to oFog under any mask lands in oFog.x, the component the
-+ * epilogue passes on (xemu vsh-prog.c fog_mask_str). NFSU1 writes oFog.w only
-+ * in 35 of its 51 race programs; read as .w-stays-in-.w they had no fog at
-+ * all. RECOMP_FOG_X=0 restores the old translation. */
++/* RECOMP_FOG_X=1: as in xemu (vsh-prog.c fog_mask_str), a write to oFog under
++ * any mask puts the first component of the result in oFog.x, the component the
++ * epilogue passes on. NFSU1 writes oFog.w only in 35 of its 51 race programs;
++ * read as .w-stays-in-.w they have no fog at all. Off until compared with an
++ * Xbox or xemu frame of the same place. */
 +static int fog_to_x(void)
 +{
 +    static int on = -1;
 +    if (on < 0) {
 +        const char *e = getenv("RECOMP_FOG_X");
-+        on = !(e && e[0] == '0' && !e[1]);
++        on = e && e[0] == '1' && !e[1];
 +    }
 +    return on;
 +}
@@ -1928,17 +1929,14 @@ index 921b2ac..9456bcc 100644
  static const char *const s_out_names[13] = {
      "oPos", "o1", "o2", "oD0", "oD1", "oFog", "oPts", "oB0", "oB1",
      "oT0", "oT1", "oT2", "oT3",
-@@ -212,7 +227,12 @@ int nv2a_gl_vsh_program(const uint32_t (*prog)[4], uint32_t slots,
+@@ -212,7 +228,9 @@ int nv2a_gl_vsh_program(const uint32_t (*prog)[4], uint32_t slots,
              const char *val = f(t, 3, 2, 1) ? "l" : "m";
              uint32_t addr = f(t, 3, 3, 8);
              if (f(t, 3, 11, 1)) {
 -                if (addr < 13)
-+                if (addr == 5 && fog_to_x()) {
-+                    int i = 0;
-+                    while (!(omask & (8u >> i)))    /* first masked of x, y, z, w */
-+                        i++;
-+                    emit(&o, "        oFog.x = %s.%c;\n", val, s_swz[i]);
-+                } else if (addr < 13)
++                if (addr == 5 && fog_to_x())
++                    emit(&o, "        oFog.x = %s.x;\n", val);
++                else if (addr < 13)
                      write_masked(&o, s_out_names[addr], omask, val);
              } else {
                  char dst[48];
@@ -2506,7 +2504,7 @@ index 0000000..4b95cd2
 +
 +#endif
 diff --git a/xboxrecomp/src/nv2a_vk/nv2a_vk.c b/xboxrecomp/src/nv2a_vk/nv2a_vk.c
-index 773dd12..b95c1fe 100644
+index 773dd12..2d13da1 100644
 --- a/xboxrecomp/src/nv2a_vk/nv2a_vk.c
 +++ b/xboxrecomp/src/nv2a_vk/nv2a_vk.c
 @@ -29,7 +29,7 @@
@@ -2835,7 +2833,7 @@ index 773dd12..b95c1fe 100644
      rg.imageExtent.depth = 1;
      vkCmdCopyBufferToImage(s_cb, s_f->ring, t->image, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
  }
-@@ -1212,6 +1376,96 @@ static void tex_fill(VkTex *t, uint32_t va, uint32_t layer)
+@@ -1212,6 +1376,106 @@ static void tex_fill(VkTex *t, uint32_t va, uint32_t layer)
      tex_copy_from_ring(t, at, 0, layer, 0);
  }
  
@@ -2850,7 +2848,8 @@ index 773dd12..b95c1fe 100644
 +typedef struct { VkImage image; VkImageView view; VkDeviceMemory mem; VkFormat fmt; uint32_t w, h, levels; int ok; } HdGpu;
 +static HdGpu   *s_hdg;
 +static uint32_t s_hdg_count, s_hdg_next, s_hdg_made, s_hdg_frames;
-+static int      s_hdg_state;            /* 0 waiting for preload, 1 uploading, 2 done or off */
++static int      s_hdg_state;            /* 0 waiting for preload, 1 uploading, 3 freeing the copies in RAM, 2 done or off */
++static uint32_t s_hdg_dropped;
 +static uint64_t s_hdg_bytes;
 +
 +static void hd_gpu_step(void)
@@ -2865,6 +2864,15 @@ index 773dd12..b95c1fe 100644
 +        s_hdg_count = nfsu1_hd_count();
 +        if (!s_hdg_count || !(s_hdg = calloc(s_hdg_count, sizeof *s_hdg))) { s_hdg_state = 2; return; }
 +        s_hdg_state = 1;
++    }
++    if (s_hdg_state == 3) {             /* all drawn from the GPU now; a few a frame, 3500 at once may hitch */
++        uint32_t end = s_hdg_dropped + 64;
++        for (; s_hdg_dropped < end && s_hdg_dropped < s_hdg_count; s_hdg_dropped++)
++            if (s_hdg[s_hdg_dropped].ok)
++                nfsu1_hd_drop_resident(s_hdg_dropped);
++        if (s_hdg_dropped == s_hdg_count)
++            s_hdg_state = 2;
++        return;
 +    }
 +    uint64_t slice = 0;
 +    s_hdg_frames++;
@@ -2916,7 +2924,7 @@ index 773dd12..b95c1fe 100644
 +        s_hdg_bytes += info.bytes;
 +    }
 +    if (s_hdg_next == s_hdg_count) {
-+        s_hdg_state = 2;
++        s_hdg_state = 3;
 +        LOGE("[HD] %u images on the GPU for %u records, %llu MB, in %u frames\n", s_hdg_made, s_hdg_count,
 +             (unsigned long long)(s_hdg_bytes >> 20), s_hdg_frames);
 +    }
@@ -2932,7 +2940,7 @@ index 773dd12..b95c1fe 100644
  /* face: bytes per cube face (cube_face_bytes), 0 for a 2D texture;
   * levels: mip levels to sample (1 = none). */
  static VkImageView tex_get(uint32_t va, uint32_t color, uint32_t w, uint32_t h, uint32_t pitch,
-@@ -1221,6 +1475,16 @@ static VkImageView tex_get(uint32_t va, uint32_t color, uint32_t w, uint32_t h,
+@@ -1221,6 +1485,16 @@ static VkImageView tex_get(uint32_t va, uint32_t color, uint32_t w, uint32_t h,
      uint32_t i, hash;
      VkFormat fmt = VK_FORMAT_B8G8R8A8_UNORM;
      uint32_t layers = face ? 6 : 1, f, size;
@@ -2949,7 +2957,7 @@ index 773dd12..b95c1fe 100644
  
      for (i = s_tex_head[tex_bucket(va, color, w, h)]; i; i = s_tex_next[i - 1]) {
          VkTex *c = &s_tex[i - 1];
-@@ -1234,6 +1498,19 @@ static VkImageView tex_get(uint32_t va, uint32_t color, uint32_t w, uint32_t h,
+@@ -1234,6 +1508,19 @@ static VkImageView tex_get(uint32_t va, uint32_t color, uint32_t w, uint32_t h,
          t->used = s_frame;
          return t->view;
      }
@@ -2969,7 +2977,7 @@ index 773dd12..b95c1fe 100644
      hash = bytes_hash(va, face ? face * 6 : tex_bytes(color, w, h, pitch));
      if (color == 0x0B)
          hash ^= bytes_hash(s_palette_va, 1024) * 31u;
-@@ -1241,6 +1518,8 @@ static VkImageView tex_get(uint32_t va, uint32_t color, uint32_t w, uint32_t h,
+@@ -1241,6 +1528,8 @@ static VkImageView tex_get(uint32_t va, uint32_t color, uint32_t w, uint32_t h,
          t->used = t->checked = s_frame;
          return t->view;
      }
@@ -2978,7 +2986,7 @@ index 773dd12..b95c1fe 100644
      if (s_tex_changes < 0) {
          const char *e = getenv("RECOMP_TEX_CHANGES");
          s_tex_changes = e && atoi(e) > 0;
-@@ -1251,7 +1530,60 @@ static VkImageView tex_get(uint32_t va, uint32_t color, uint32_t w, uint32_t h,
+@@ -1251,7 +1540,60 @@ static VkImageView tex_get(uint32_t va, uint32_t color, uint32_t w, uint32_t h,
      if (s_have_bc && color == 0x0C) fmt = VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
      if (s_have_bc && color == 0x0E) fmt = VK_FORMAT_BC2_UNORM_BLOCK;
      if (s_have_bc && color == 0x0F) fmt = VK_FORMAT_BC3_UNORM_BLOCK;
@@ -3040,7 +3048,7 @@ index 773dd12..b95c1fe 100644
          tex_free(t);
          t = NULL;
      }
-@@ -1266,14 +1598,22 @@ static VkImageView tex_get(uint32_t va, uint32_t color, uint32_t w, uint32_t h,
+@@ -1266,14 +1608,22 @@ static VkImageView tex_get(uint32_t va, uint32_t color, uint32_t w, uint32_t h,
              tex_free(t);
          t->va = va; t->color = color; t->w = w; t->h = h; t->pitch = pitch; t->fmt = fmt;
          t->face = face; t->levels = levels;
@@ -3065,7 +3073,7 @@ index 773dd12..b95c1fe 100644
          }
          tex_index_add(t);
          if (s_trace)
-@@ -1281,17 +1621,43 @@ static VkImageView tex_get(uint32_t va, uint32_t color, uint32_t w, uint32_t h,
+@@ -1281,17 +1631,43 @@ static VkImageView tex_get(uint32_t va, uint32_t color, uint32_t w, uint32_t h,
                   face ? " cube" : "");
      }
      t->hash = hash;
@@ -3119,7 +3127,7 @@ index 773dd12..b95c1fe 100644
  }
  
  /* A cube map whose faces the title renders (race car reflections: six
-@@ -1347,6 +1713,8 @@ static VkImageView cube_from_surfaces(uint32_t va, uint32_t w, uint32_t h, uint3
+@@ -1347,6 +1723,8 @@ static VkImageView cube_from_surfaces(uint32_t va, uint32_t w, uint32_t h, uint3
              LOGE("cube 0x%08X %ux%u from surfaces (stored %u)\n", va, w, h, size);
      }
      c->used = s_frame;
@@ -3128,7 +3136,7 @@ index 773dd12..b95c1fe 100644
      for (f = 0; f < 6; f++) {
          VkSurf *sf = faces[f];
          VkImageBlit bl;
-@@ -1516,11 +1884,7 @@ static void bind_stage(const uint32_t *regs, int i, float scale[2], VkDescriptor
+@@ -1516,11 +1894,7 @@ static void bind_stage(const uint32_t *regs, int i, float scale[2], VkDescriptor
                  levels = s_mips ? 2 : 1;            /* has a chain: see below */
                  dyn_cube = 1;
              } else {
@@ -3140,7 +3148,7 @@ index 773dd12..b95c1fe 100644
              }
          }
      } else if (rt) {
-@@ -1528,11 +1892,7 @@ static void bind_stage(const uint32_t *regs, int i, float scale[2], VkDescriptor
+@@ -1528,11 +1902,7 @@ static void bind_stage(const uint32_t *regs, int i, float scale[2], VkDescriptor
          *sampled = rt;
          rt_scale(w, h, rt->w, rt->h, rt->aa_sx, rt->aa_sy, scale);
      } else {
@@ -3152,7 +3160,7 @@ index 773dd12..b95c1fe 100644
      }
      addr = regs[base + 2];
      filter = regs[base + 5];
-@@ -1650,7 +2010,7 @@ static const char *cache_dir(void)
+@@ -1650,7 +2020,7 @@ static const char *cache_dir(void)
  #if defined(__SWITCH__)
      return "sdmc:/switch/nfsu1x/";
  #else
@@ -3161,7 +3169,7 @@ index 773dd12..b95c1fe 100644
  #endif
  }
  
-@@ -2387,6 +2747,7 @@ static int create_swapchain(void)
+@@ -2387,6 +2757,7 @@ static int create_swapchain(void)
          if (vkCreateImageView(s_dev, &vi, NULL, &s_sc_views[i]) != VK_SUCCESS)
              s_sc_views[i] = VK_NULL_HANDLE;     /* that image falls back to the blit */
      }
@@ -3169,7 +3177,7 @@ index 773dd12..b95c1fe 100644
      fprintf(stderr, "  [VK] swapchain %ux%u, %u images, format %d, present mode %d\n",
              s_sc_extent.width, s_sc_extent.height, s_sc_count, s_sc_format, mode);
      return 1;
-@@ -2433,30 +2794,29 @@ static int ready(void)
+@@ -2433,30 +2804,29 @@ static int ready(void)
  #else
      {
          const char *e = getenv("RECOMP_VK_HEADLESS");
@@ -3213,7 +3221,7 @@ index 773dd12..b95c1fe 100644
      }
      {
          const char *v = getenv("RECOMP_VK_VALIDATION");
-@@ -2495,7 +2855,7 @@ static int ready(void)
+@@ -2495,7 +2865,7 @@ static int ready(void)
          if (pp.limits.maxFramebufferHeight < m) m = pp.limits.maxFramebufferHeight;
          s_max_size = m ? m : 4096;
          if (!(k > 0.0)) k = 1.0;                    /* unset, 0 or garbage */
@@ -3222,7 +3230,7 @@ index 773dd12..b95c1fe 100644
          e = getenv("RECOMP_VK_SQUARE");
          s_square_env = xbox_video_widescreen() && !(e && *e == '0');
          e = getenv("RECOMP_GL_SCALE_X");
-@@ -2504,11 +2864,16 @@ static int ready(void)
+@@ -2504,11 +2874,16 @@ static int ready(void)
              s_square_env = 0;
          s_square = s_square_env && nv2a_vk_square;
          if (k > 0.0)
@@ -3240,7 +3248,7 @@ index 773dd12..b95c1fe 100644
      }
      if (s_ubo_align < 16) s_ubo_align = 16;
      vkGetPhysicalDeviceMemoryProperties(s_pd, &s_memprops);
-@@ -2530,6 +2895,7 @@ static int ready(void)
+@@ -2530,6 +2905,7 @@ static int ready(void)
              s_aniso = 1.0f;
          if (s_aniso > pp.limits.maxSamplerAnisotropy)
              s_aniso = pp.limits.maxSamplerAnisotropy;
@@ -3248,7 +3256,7 @@ index 773dd12..b95c1fe 100644
      }
      {
          VkFormatProperties fp;
-@@ -2565,10 +2931,14 @@ static int ready(void)
+@@ -2565,10 +2941,14 @@ static int ready(void)
          }
      }
  #else
@@ -3265,7 +3273,7 @@ index 773dd12..b95c1fe 100644
  #endif
  
      qci.queueFamilyIndex = s_qfam;
-@@ -2613,8 +2983,8 @@ static int ready(void)
+@@ -2613,8 +2993,8 @@ static int ready(void)
  #undef GET
  
      if (!s_headless && !create_swapchain()) {
@@ -3276,7 +3284,7 @@ index 773dd12..b95c1fe 100644
      }
  
      {
-@@ -2785,7 +3155,17 @@ static void kick_submit(void)
+@@ -2785,7 +3165,17 @@ static void kick_submit(void)
  
  /* ── Render state ─────────────────────────────────────────────────── */
  
@@ -3295,7 +3303,7 @@ index 773dd12..b95c1fe 100644
  static void argb_vec4(uint32_t v, float out[4])
  {
      out[0] = byte_f(v, 16); out[1] = byte_f(v, 8);
-@@ -3116,9 +3496,27 @@ static int upload_vertices(const Nv2aRawBatch *b)
+@@ -3116,9 +3506,27 @@ static int upload_vertices(const Nv2aRawBatch *b)
              slot[np++] = a;
      pack_at = bytes;
      bytes += (VkDeviceSize)nv * np * 16;
@@ -3326,7 +3334,7 @@ index 773dd12..b95c1fe 100644
      dst = (uint8_t *)map;
      if (!dst)
          return 0;
-@@ -3135,8 +3533,6 @@ static int upload_vertices(const Nv2aRawBatch *b)
+@@ -3135,8 +3543,6 @@ static int upload_vertices(const Nv2aRawBatch *b)
                      memcpy(o, b->attrs + ((size_t)v * NV2A_RAW_ATTRS + slot[i]) * 4, 16);
              }
      }
@@ -3335,7 +3343,7 @@ index 773dd12..b95c1fe 100644
      for (a = 0; a < NV2A_RAW_ATTRS; a++) {
          memset(&bind[a], 0, sizeof bind[a]);
          memset(&attr[a], 0, sizeof attr[a]);
-@@ -3161,7 +3557,7 @@ static int upload_vertices(const Nv2aRawBatch *b)
+@@ -3161,7 +3567,7 @@ static int upload_vertices(const Nv2aRawBatch *b)
              /* Absent: the title's SET_VERTEX_DATA* value, stride 0. */
              bind[a].stride = 0;
              attr[a].format = VK_FORMAT_R32G32B32A32_SFLOAT;
@@ -3344,7 +3352,7 @@ index 773dd12..b95c1fe 100644
          }
      }
      {
-@@ -3179,12 +3575,32 @@ static int upload_vertices(const Nv2aRawBatch *b)
+@@ -3179,12 +3585,32 @@ static int upload_vertices(const Nv2aRawBatch *b)
              last_gen = s_cb_gen;
          }
      }
@@ -3383,7 +3391,7 @@ index 773dd12..b95c1fe 100644
      return 1;
  }
  
-@@ -3262,6 +3678,14 @@ static int regs_changed(const uint32_t *r)
+@@ -3262,6 +3688,14 @@ static int regs_changed(const uint32_t *r)
      int changed = 0;
  
      for (blk = 0; blk < 0x2000 / 64; blk++) {
@@ -3398,7 +3406,7 @@ index 773dd12..b95c1fe 100644
          if (!dirty[blk])
              continue;
          dirty[blk] = 0;
-@@ -3435,6 +3859,8 @@ static void vk_draw_raw(const Nv2aRawBatch *b)
+@@ -3435,6 +3869,8 @@ static void vk_draw_raw(const Nv2aRawBatch *b)
  
      if (!ready())
          return;
@@ -3407,7 +3415,7 @@ index 773dd12..b95c1fe 100644
      s_regs = r;
      s_batch = b;
      if (s_inst_on < 0) {
-@@ -3467,11 +3893,11 @@ static void vk_draw_raw(const Nv2aRawBatch *b)
+@@ -3467,11 +3903,11 @@ static void vk_draw_raw(const Nv2aRawBatch *b)
      psh_key(r, &pk);
      {
          uint32_t made = s_prog_made;
@@ -3421,7 +3429,7 @@ index 773dd12..b95c1fe 100644
          }
      }
      if (!p)
-@@ -3593,8 +4019,12 @@ static void vk_draw_raw(const Nv2aRawBatch *b)
+@@ -3593,8 +4029,12 @@ static void vk_draw_raw(const Nv2aRawBatch *b)
              iat = ring_alloc((VkDeviceSize)n * 2, 4, &map);
              o = (uint16_t *)map;
              if (!o) return;
@@ -3436,7 +3444,7 @@ index 773dd12..b95c1fe 100644
              vkCmdBindIndexBuffer(s_cb, s_f->ring, iat, VK_INDEX_TYPE_UINT16);
          } else {
              iat = ring_alloc((VkDeviceSize)n * 4, 4, &map);
-@@ -3787,6 +4217,17 @@ static void dump_surface(VkSurf *s, const char *path)
+@@ -3787,6 +4227,17 @@ static void dump_surface(VkSurf *s, const char *path)
      vkCmdCopyImageToBuffer(s_cb, s->image, VK_IMAGE_LAYOUT_GENERAL, buf, 1, &rg);
      flush_frame_wait();
      if (vkMapMemory(s_dev, mem, 0, bci.size, 0, &ptr) == VK_SUCCESS) {
@@ -3454,7 +3462,7 @@ index 773dd12..b95c1fe 100644
          dump_bmp(path, (const uint8_t *)ptr, s->pw, s->ph);
          vkUnmapMemory(s_dev, mem);
      }
-@@ -3808,6 +4249,7 @@ static VkDescriptorSetLayout s_pp_dsl;
+@@ -3808,6 +4259,7 @@ static VkDescriptorSetLayout s_pp_dsl;
  static VkPipelineLayout      s_pp_layout;
  static VkSampler             s_pp_sampler;
  static struct { VkFormat fmt; VkPipeline pipe; } s_pp[2];
@@ -3462,7 +3470,7 @@ index 773dd12..b95c1fe 100644
  
  static const char s_pp_vs[] =
      "#version 450\n"
-@@ -3825,15 +4267,14 @@ static const char s_pp_fs[] =
+@@ -3825,15 +4277,14 @@ static const char s_pp_fs[] =
      "float Lat(vec2 uv) { return L(textureLod(src, uv, 0.0).rgb); }\n"
      "#define LO(x, y) L(textureLodOffset(src, uv, 0.0, ivec2(x, y)).rgb)\n"
      "const float Q[8] = float[](1.0, 1.0, 1.0, 1.5, 2.0, 2.0, 4.0, 8.0);\n"
@@ -3480,7 +3488,7 @@ index 773dd12..b95c1fe 100644
      "    float lDL = LO(-1, 1), lUR = LO(1, -1), lUL = LO(-1, -1), lDR = LO(1, 1);\n"
      "    float lDU = lD + lU, lLR = lL + lR;\n"
      "    float lLc = lDL + lUL, lDc = lDL + lDR, lRc = lDR + lUR, lUc = lUR + lUL;\n"
-@@ -3872,7 +4313,18 @@ static const char s_pp_fs[] =
+@@ -3872,7 +4323,18 @@ static const char s_pp_fs[] =
      "    float s2 = (-2.0 * s1 + 3.0) * s1 * s1;\n"
      "    fin = max(fin, s2 * s2 * pc.rcp.z);\n"
      "    if (hor) uv.y += fin * step; else uv.x += fin * step;\n"
@@ -3500,7 +3508,7 @@ index 773dd12..b95c1fe 100644
      "}\n";
  
  static int fxaa_on(void)
-@@ -3910,6 +4362,8 @@ static VkPipeline pp_pipe(VkFormat fmt)
+@@ -3910,6 +4372,8 @@ static VkPipeline pp_pipe(VkFormat fmt)
      for (i = 0; i < 2; i++)
          if (s_pp[i].pipe && s_pp[i].fmt == fmt)
              return s_pp[i].pipe;
@@ -3509,7 +3517,7 @@ index 773dd12..b95c1fe 100644
      if (!s_pp_layout) {
          VkDescriptorSetLayoutBinding b = { 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
                                             VK_SHADER_STAGE_FRAGMENT_BIT, NULL };
-@@ -3976,6 +4430,7 @@ static VkPipeline pp_pipe(VkFormat fmt)
+@@ -3976,6 +4440,7 @@ static VkPipeline pp_pipe(VkFormat fmt)
      if (!pipe) {
          LOGE("FXAA pipeline failed; presenting with a blit\n");
          s_fxaa = 0;
@@ -3517,7 +3525,7 @@ index 773dd12..b95c1fe 100644
          return VK_NULL_HANDLE;
      }
      i = s_pp[0].pipe ? 1 : 0;
-@@ -4001,8 +4456,15 @@ static int present_fxaa(VkSurf *s, VkImage dst, VkImageView dview, VkFormat fmt,
+@@ -4001,8 +4466,15 @@ static int present_fxaa(VkSurf *s, VkImage dst, VkImageView dview, VkFormat fmt,
      VkRect2D sc = { { dx, dy }, { (uint32_t)dw, (uint32_t)dh } };
      VkDescriptorImageInfo ii;
      VkWriteDescriptorSet wr = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
@@ -3535,7 +3543,7 @@ index 773dd12..b95c1fe 100644
      if (!pipe || !dview)
          return 0;
      end_rendering();
-@@ -4040,7 +4502,8 @@ static int present_fxaa(VkSurf *s, VkImage dst, VkImageView dview, VkFormat fmt,
+@@ -4040,7 +4512,8 @@ static int present_fxaa(VkSurf *s, VkImage dst, VkImageView dview, VkFormat fmt,
      p_push_desc(s_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, s_pp_layout, 0, 1, &wr);
      pc[0] = (float)dx; pc[1] = (float)dy; pc[2] = (float)dw; pc[3] = (float)dh;
      pc[4] = 1.0f / (float)s->pw; pc[5] = 1.0f / (float)s->ph;
@@ -3545,7 +3553,7 @@ index 773dd12..b95c1fe 100644
      vkCmdPushConstants(s_cb, s_pp_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, pc);
      vkCmdDraw(s_cb, 3, 1, 0, 0);
      p_end_rendering(s_cb);
-@@ -4059,12 +4522,13 @@ static int present_fxaa(VkSurf *s, VkImage dst, VkImageView dview, VkFormat fmt,
+@@ -4059,12 +4532,13 @@ static int present_fxaa(VkSurf *s, VkImage dst, VkImageView dview, VkFormat fmt,
  static void dump_fxaa(VkSurf *s, const char *path)
  {
      static VkSurf t;
@@ -3561,7 +3569,7 @@ index 773dd12..b95c1fe 100644
          if (!make_image(t.pw, t.ph, VK_FORMAT_B8G8R8A8_UNORM,
                          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                          VK_IMAGE_ASPECT_COLOR_BIT, &t.image, &t.view, &t.mem)) {
-@@ -4086,16 +4550,15 @@ static void dump_fxaa(VkSurf *s, const char *path)
+@@ -4086,16 +4560,15 @@ static void dump_fxaa(VkSurf *s, const char *path)
   * elsewhere: the call is skipped. */
  extern void nv2a_host_frame_presented(uint32_t width, uint32_t height) __attribute__((weak));
  
@@ -3582,7 +3590,7 @@ index 773dd12..b95c1fe 100644
  
      if (!ready())
          return;
-@@ -4121,19 +4584,24 @@ static void vk_flip(void)
+@@ -4121,19 +4594,24 @@ static void vk_flip(void)
          }
      }
      {
@@ -3614,7 +3622,7 @@ index 773dd12..b95c1fe 100644
          s_hz_progs = s_hz_texs = s_hz_draws = 0;
          s_hz_prog_ns = s_hz_tex_ns = s_hz_tex_bytes = 0;
      }
-@@ -4178,23 +4646,33 @@ static void vk_flip(void)
+@@ -4178,23 +4656,33 @@ static void vk_flip(void)
      end_rendering();
      s_rt = NULL;
      s_rt_depth = NULL;
@@ -3651,7 +3659,7 @@ index 773dd12..b95c1fe 100644
              snprintf(path, sizeof path, "%s%05u_fxaa.bmp", dump_prefix, s_frame);
              barrier_all();
              dump_fxaa(s, path);
-@@ -4202,6 +4680,55 @@ static void vk_flip(void)
+@@ -4202,6 +4690,55 @@ static void vk_flip(void)
      }
      barrier_all();
  
@@ -3707,7 +3715,7 @@ index 773dd12..b95c1fe 100644
      VT("flip %u: surface %08X drew %d, acquiring\n", s_frame, s ? s->va : 0, s_drew_any);
      if (!s_headless) {
          VkResult rr = vkAcquireNextImageKHR(s_dev, s_swapchain, UINT64_MAX, s_f->acquired,
-@@ -4228,7 +4755,7 @@ static void vk_flip(void)
+@@ -4228,7 +4765,7 @@ static void vk_flip(void)
                  dw = (int)(lw * scale); dh = (int)(lh * scale);
                  dx = ((int)ww - dw) / 2; dy = ((int)wh - dh) / 2;
              }
@@ -3716,7 +3724,7 @@ index 773dd12..b95c1fe 100644
                  && present_fxaa(s, dst, s_sc_views[idx], s_sc_format, s_sc_extent, dx, dy, dw, dh,
                                  VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
                                  VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT))
-@@ -4272,6 +4799,16 @@ static void vk_flip(void)
+@@ -4272,6 +4809,16 @@ static void vk_flip(void)
              vkCmdPipelineBarrier(s_cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                   VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 1, &b);
          presented:;
@@ -3733,7 +3741,7 @@ index 773dd12..b95c1fe 100644
          }
      }
      VT("flip %u: submit (image %d)\n", s_frame, have_image);
-@@ -4335,6 +4872,9 @@ static void vk_flip(void)
+@@ -4335,6 +4882,9 @@ static void vk_flip(void)
      VT("flip %u: presented, waiting for frame slot\n", s_frame);
      s_fi = (s_fi + 1) % VK_FRAMES;
      frame_begin();
@@ -3743,7 +3751,7 @@ index 773dd12..b95c1fe 100644
      VT("flip %u: next frame recording\n", s_frame);
      s_dyn_valid = 0;
  #if !defined(__SWITCH__)
-@@ -4410,16 +4950,37 @@ static void q_timed_wait(void)
+@@ -4410,16 +4960,37 @@ static void q_timed_wait(void)
  }
  
  /* Room for `size` contiguous bytes; returns where to write them. */
@@ -3784,7 +3792,7 @@ index 773dd12..b95c1fe 100644
              q_timed_wait();
          s_q_producer_waits = 0;
          pthread_mutex_unlock(&s_q_lock);
-@@ -4429,7 +4990,7 @@ static uint8_t *q_reserve(size_t size)
+@@ -4429,7 +5000,7 @@ static uint8_t *q_reserve(size_t size)
          QHdr *w = (QHdr *)(s_q + off);
          w->type = Q_WRAP;                        /* ring has slack past the end */
          w->size = (uint32_t)(Q_BYTES - off);
@@ -3793,7 +3801,7 @@ index 773dd12..b95c1fe 100644
          off = 0;
      }
      return s_q + off;
-@@ -4437,12 +4998,15 @@ static uint8_t *q_reserve(size_t size)
+@@ -4437,12 +5008,15 @@ static uint8_t *q_reserve(size_t size)
  
  static void q_publish(size_t size)
  {
@@ -3815,7 +3823,7 @@ index 773dd12..b95c1fe 100644
  }
  
  /* The shadow blocks that changed since the last record: the executor's
-@@ -4457,9 +5021,21 @@ static uint32_t q_reg_collect(void)
+@@ -4457,9 +5031,21 @@ static uint32_t q_reg_collect(void)
      if (!s_q_live_regs)
          return 0;
      for (c = 0; c < REG_WORDS / 16; c++) {
@@ -3837,7 +3845,7 @@ index 773dd12..b95c1fe 100644
          if (memcmp(s_q_live_regs + c * 16, s_q_regs + c * 16, 64) != 0) {
              uint32_t k;
              for (k = 0; k < s_q_npend && s_q_pend[k] != c; k++) { }
-@@ -4499,6 +5075,34 @@ static uint32_t q_rows_diff(const uint32_t (*live)[4], uint32_t (*sent)[4], uint
+@@ -4499,6 +5085,34 @@ static uint32_t q_rows_diff(const uint32_t (*live)[4], uint32_t (*sent)[4], uint
      return n;
  }
  
@@ -3872,7 +3880,7 @@ index 773dd12..b95c1fe 100644
  /* Header plus the shadow changes; returns the offset after them. */
  static size_t q_write_state(uint8_t *rec, uint32_t type, uint32_t nprog, uint32_t nconst,
                              const Nv2aRawBatch *b)
-@@ -4510,12 +5114,13 @@ static size_t q_write_state(uint8_t *rec, uint32_t type, uint32_t nprog, uint32_
+@@ -4510,12 +5124,13 @@ static size_t q_write_state(uint8_t *rec, uint32_t type, uint32_t nprog, uint32_
      h->nreg = q_reg_emit((QRegChunk *)(rec + at));
      at += (size_t)h->nreg * sizeof(QRegChunk);
      if (b && nprog) {
@@ -3889,7 +3897,7 @@ index 773dd12..b95c1fe 100644
          at += (size_t)h->nconst * sizeof(QRow);
      }
      return at;
-@@ -4535,10 +5140,10 @@ static void q_draw(const Nv2aRawBatch *b)
+@@ -4535,10 +5150,10 @@ static void q_draw(const Nv2aRawBatch *b)
      s_q_live_regs = b->regs;
      nreg = q_reg_collect();
      if (b->vp_program && b->vp_prog_gen != s_q_prog_gen && b->vp_slots <= PROG_ROWS)
@@ -3903,7 +3911,7 @@ index 773dd12..b95c1fe 100644
      size = sizeof(QHdr) + (size_t)nreg * sizeof(QRegChunk)
           + (size_t)(nprog + nconst) * sizeof(QRow);
      batch_at = size;
-@@ -4589,7 +5194,7 @@ static void q_draw(const Nv2aRawBatch *b)
+@@ -4589,7 +5204,7 @@ static void q_draw(const Nv2aRawBatch *b)
      memcpy(rec + idx_at, b->indices, (size_t)b->index_count * 4);
      qb->indices = (const uint32_t *)(uintptr_t)idx_at;
      ((QHdr *)rec)->size = (uint32_t)size;
@@ -3912,7 +3920,7 @@ index 773dd12..b95c1fe 100644
  }
  
  static void q_clear(const Nv2aSurface *sf, const Nv2aRenderState *rs,
-@@ -4620,6 +5225,7 @@ static void q_flip(void)
+@@ -4620,6 +5235,7 @@ static void q_flip(void)
      /* No more than two frames behind the executor. */
      if (__atomic_load_n(&s_q_flips, __ATOMIC_ACQUIRE) >= 2) {
          uint64_t t0 = hz_now();
@@ -3920,7 +3928,7 @@ index 773dd12..b95c1fe 100644
          pthread_mutex_lock(&s_q_lock);
          s_q_producer_waits = 1;
          while (__atomic_load_n(&s_q_flips, __ATOMIC_ACQUIRE) >= 2)
-@@ -4641,11 +5247,19 @@ static void *q_vk_thread(void *arg)
+@@ -4641,11 +5257,19 @@ static void *q_vk_thread(void *arg)
  {
      extern void xbox_nx_pin_renderer(void);
      extern void xbox_nx_track_thread(void *entry);
@@ -3941,7 +3949,7 @@ index 773dd12..b95c1fe 100644
          uint8_t *rec;
          const QHdr *h;
          size_t at;
-@@ -4653,17 +5267,36 @@ static void *q_vk_thread(void *arg)
+@@ -4653,17 +5277,36 @@ static void *q_vk_thread(void *arg)
  
          if (!avail) {
              uint64_t t0 = hz_now();
@@ -3980,7 +3988,7 @@ index 773dd12..b95c1fe 100644
          if (h->type != Q_WRAP) {
              at = sizeof(QHdr);
              for (i = 0; i < h->nreg; i++, at += sizeof(QRegChunk)) {
-@@ -4681,18 +5314,20 @@ static void *q_vk_thread(void *arg)
+@@ -4681,18 +5324,20 @@ static void *q_vk_thread(void *arg)
              }
              s_regs = g_regs;                    /* what clears/presents read */
              if (h->type == Q_DRAW) {
@@ -4010,7 +4018,7 @@ index 773dd12..b95c1fe 100644
                  s_q_src = NULL;
              } else if (h->type == Q_CLEAR) {
                  const QClear *c = (const QClear *)(rec + at);
-@@ -4700,13 +5335,18 @@ static void *q_vk_thread(void *arg)
+@@ -4700,13 +5345,18 @@ static void *q_vk_thread(void *arg)
              } else if (h->type == Q_FLIP) {
                  vk_flip();
                  __atomic_sub_fetch(&s_q_flips, 1, __ATOMIC_ACQ_REL);
@@ -4034,7 +4042,7 @@ index 773dd12..b95c1fe 100644
          }
      }
      return NULL;
-@@ -4777,3 +5417,6 @@ void nv2a_vk_install(void)
+@@ -4777,3 +5427,6 @@ void nv2a_vk_install(void)
      nv2a_backend_register(&s_backend);
      fprintf(stderr, "[BOOT] NV2A Vulkan renderer registered\n");
  }

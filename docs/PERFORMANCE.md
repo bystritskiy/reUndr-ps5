@@ -117,12 +117,13 @@ Read, not measured: the PS5_Mesa commits after the pinned one change memory hand
 4. **Car skins and wheels in HD.** The game composites car skins (512x512) and wheel atlases at run time
    in P8, so their indices exist in no file on the disc and an HD pack cannot key them. A dump of the
    composed skin (`NFSU1_HD_P8=1` + `NFSU1_HD_DUMP`) works for one car, paint and vinyl at a time.
-5. **Fog (fixed, `RECOMP_FOG_X`).** The vertex program epilogue uses `oFog.x`, but 35 of the 51 race
-   vertex programs logged write only `oFog.w`, so most of the world was drawn without the game's distance
-   fog. On the NV2A a write to `oFog` under any mask lands in `.x`: xemu translates it that way
-   (`vsh-prog.c`, changed to "mimic observed hardware behavior"), checked against the hardware results of
-   nxdk_pgraph_tests (`Fog_coord_vec4`). The translation now does the same, on by default;
-   `RECOMP_FOG_X=0` gives the old picture. Not compared with an Xbox frame of the same place.
+5. **Fog (`RECOMP_FOG_X=1`, off by default).** The vertex program epilogue uses `oFog.x`, but 35 of the 51 race
+   vertex programs logged write only `oFog.w`, so most of the world is drawn without the game's distance
+   fog. In xemu (`vsh-prog.c`, `fog_mask_str`, changed to "mimic observed hardware behavior") a write to
+   `oFog` under any mask puts the first component of the source, after its swizzle, in `.x`. With
+   `RECOMP_FOG_X=1` the translation does the same. In the 13 different vertex programs kept from our host runs
+   every fog source is replicated (`R3.wwww * R2.wwww`, `v4.wwww`), so `.x` and `.w` of the result are
+   the same number. Not compared with an Xbox or xemu frame of the same place, hence off.
 6. **Reflection shimmer.** Street-lamp glints in the glare streaks flickered as the car moved, because
    the streak taps fell between thin glints; `RECOMP_FLARE_GLARE_PREFILTER` (on with the glare) fixes
    that. Other shimmer in the car reflections was not investigated.
