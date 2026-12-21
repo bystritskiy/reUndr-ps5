@@ -143,7 +143,8 @@ merges two controllers into one, doesn't add a player.
 ## Settings
 
 Press **Touchpad + Options** during the game for the port menu. It has render scale, FXAA,
-filtering, reflections, motion blur (Off, Low, Original), detail distance (8x by default), vibration strength (both grips, a knock at each gear change), All Speakers (on by default), a speaker
+filtering, reflections, motion blur (Off, Low, Original), detail distance (8x by default), vibration strength (both grips, a knock at each gear change), DualSense haptics and adaptive triggers with a strength
+for each effect (the Controller tab, both on by default), All Speakers (on by default), a speaker
 test that plays a tone from one speaker at a time, the frame rate, a performance overlay and a
 60-second benchmark; changes apply at once. The game's own Options menu is the original one.
 Saved settings override the configuration file below.
